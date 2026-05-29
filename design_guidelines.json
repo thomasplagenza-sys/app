@@ -1,0 +1,86 @@
+{
+  "theme_and_archetype": {
+    "theme": "LIGHT",
+    "archetype": "1 - Organic & Earthy",
+    "vibe": "Craftsmanship, Reliability, and Precision. The interface should feel like an architect's desk or a high-end contractor's portfolio—grounded, tactile, and professional without the sterile 'SaaS blue' look."
+  },
+  "colors": {
+    "background": "#F9F8F6",
+    "surface": "#FFFFFF",
+    "primary": "#2B4C3B",
+    "primary_hover": "#1F382B",
+    "accent": "#C07C5B",
+    "accent_hover": "#A86A4C",
+    "text_primary": "#1C1917",
+    "text_secondary": "#57534E",
+    "border": "#E5E0D8",
+    "success": "#3F6212",
+    "warning": "#B45309",
+    "danger": "#991B1B",
+    "neutral_tint": "#F3F0EA"
+  },
+  "typography": {
+    "heading_font": "Manrope",
+    "body_font": "IBM Plex Sans",
+    "scales": {
+      "h1": "text-4xl tracking-tight font-extrabold text-[#1C1917]",
+      "h2": "text-2xl tracking-tight font-bold text-[#1C1917]",
+      "h3": "text-xl font-semibold text-[#1C1917]",
+      "h4": "text-lg font-medium text-[#1C1917]",
+      "body": "text-base text-[#1C1917] leading-relaxed",
+      "body_sm": "text-sm text-[#57534E]",
+      "overline": "text-xs font-bold uppercase tracking-[0.15em] text-[#57534E]"
+    },
+    "rules": "Never use Inter. Use Manrope for high-legibility headings and IBM Plex Sans for tabular data, quotes, and pricing."
+  },
+  "layout_and_spacing": {
+    "spacing_scale": "Generous. Use p-6, p-8 for containers. Use gap-6 or gap-8 in grids.",
+    "border_radius": "Subtle roundness (rounded-md / 6px) to mimic building blocks/tiles.",
+    "dashboard_grid": "Control Room Grid (grid-cols-1 md:grid-cols-3 lg:grid-cols-4) with gap-6. Dense but readable.",
+    "quoting_interface": "Split pane layout. Left/Top: Item catalog/selection. Right/Bottom: Quote Summary. Summary must clearly separate 'Total Retail' from 'Discount' and 'Sales Price'."
+  },
+  "component_styles": {
+    "buttons": {
+      "primary": "bg-[#2B4C3B] text-white hover:bg-[#1F382B] rounded-md font-medium transition-colors",
+      "secondary": "bg-[#F3F0EA] text-[#1C1917] hover:bg-[#E5E0D8] rounded-md font-medium transition-colors",
+      "accent": "bg-[#C07C5B] text-white hover:bg-[#A86A4C] rounded-md font-medium transition-colors"
+    },
+    "cards": "bg-white border border-[#E5E0D8] rounded-md shadow-sm. Hover: shadow-md transition-shadow.",
+    "tables": "Clean, technical look. border-b border-[#E5E0D8] for rows. IBM Plex Sans for numbers.",
+    "inputs": "bg-white border border-[#E5E0D8] rounded-md focus:ring-2 focus:ring-[#2B4C3B] focus:border-transparent"
+  },
+  "icons": {
+    "library": "@phosphor-icons/react",
+    "style": "Regular weight, 20px or 24px default size. Sharp, professional.",
+    "install_command": "yarn add @phosphor-icons/react"
+  },
+  "media": [
+    {
+      "category": "login_background",
+      "url": "https://images.unsplash.com/photo-1649083048770-82e8ffd80431?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1NDh8MHwxfHNlYXJjaHwyfHxtb2Rlcm4lMjBpbnRlcmlvciUyMHJlbW9kZWxpbmd8ZW58MHx8fHwxNzgwMDE0OTU0fDA&ixlib=rb-4.1.0&q=85",
+      "description": "Modern interior remodeling living room with elegant lighting.",
+      "usage": "Use as a high-quality background image on the authentication/login page with a dark overlay (bg-black/40) to make the login box pop."
+    },
+    {
+      "category": "empty_state_blueprints",
+      "url": "https://images.pexels.com/photos/4458205/pexels-photo-4458205.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+      "description": "Architectural floor plan.",
+      "usage": "Use in dashboard empty states (e.g., 'No quotes generated yet') as a subtle, low-opacity (opacity-20) background element behind the text."
+    }
+  ],
+  "key_workflows": {
+    "quoting_rules": [
+      "CRITICAL: Itemized prices MUST NOT be visible on the generated quote sheet or PDF.",
+      "The Quote Sheet must ONLY display line item descriptions/quantities, followed by a 'Total Retail Price', 'Discount %', and final 'Sales Price'.",
+      "The UI for the sales rep building the quote will show itemized costs so they can calculate, but the 'Preview' or 'Customer View' completely hides them."
+    ],
+    "invoice_rules": [
+      "Generated from accepted quotes.",
+      "Must clearly show final Sales Price and amount paid vs due."
+    ]
+  },
+  "testing": {
+    "data_testid_requirement": "All interactive and key informational elements MUST include a `data-testid` attribute using kebab-case role-based naming (e.g., `data-testid='login-submit-button'`, `data-testid='add-line-item-button'`)."
+  },
+  "instructions_to_main_agent": "Use pure Tailwind and Shadcn UI. Implement the color palette exactly as defined. Ensure 'Manrope' is used for headings and 'IBM Plex Sans' for body and tables. Add data-testid to everything. Build a split-screen or step-by-step Quote Builder that explicitly honors the 'hide itemized prices on customer view' requirement. Do not use generic SaaS blues."
+}
