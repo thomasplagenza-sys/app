@@ -1,74 +1,896 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
-
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+import os
+import io
+import uuid
+import logging
+import secrets
+import requests
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Annotated, Literal
+
+import bcrypt
+import jwt
+from bson import ObjectId
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Query, Header
+from fastapi.responses import StreamingResponse
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, ConfigDict, EmailStr, BeforeValidator
+
+from reportlab.lib.pagesizes import LETTER
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.lib import colors
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, Image as RLImage
+from pypdf import PdfReader, PdfWriter
+
+# ---------------- DB ----------------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+# ---------------- Storage ----------------
+STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+APP_NAME = os.environ.get("APP_NAME", "remodelquotepro")
+_storage_key = None
 
-# Create a router with the /api prefix
+def init_storage():
+    global _storage_key
+    if _storage_key:
+        return _storage_key
+    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+    resp.raise_for_status()
+    _storage_key = resp.json()["storage_key"]
+    return _storage_key
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    key = init_storage()
+    resp = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key, "Content-Type": content_type}, data=data, timeout=120)
+    resp.raise_for_status()
+    return resp.json()
+
+def get_object(path: str):
+    key = init_storage()
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+
+# ---------------- Auth helpers ----------------
+JWT_ALG = "HS256"
+
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+def verify_password(pw: str, hashed: str) -> bool:
+    return bcrypt.checkpw(pw.encode(), hashed.encode())
+
+def get_jwt_secret() -> str:
+    return os.environ["JWT_SECRET"]
+
+def create_access_token(uid: str, email: str, role: str) -> str:
+    payload = {"sub": uid, "email": email, "role": role, "exp": datetime.now(timezone.utc) + timedelta(hours=12), "type": "access"}
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALG)
+
+def create_refresh_token(uid: str) -> str:
+    payload = {"sub": uid, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "refresh"}
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALG)
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALG])
+        if payload.get("type") != "access":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        user["id"] = str(user.pop("_id"))
+        user.pop("password_hash", None)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+def require_role(*roles):
+    async def dep(user: dict = Depends(get_current_user)):
+        if user["role"] not in roles:
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return user
+    return dep
+
+# Discount caps by role
+DISCOUNT_CAPS = {"sales_rep": 10.0, "manager": 20.0, "admin": 100.0}
+
+def set_auth_cookies(response: Response, access: str, refresh: str):
+    response.set_cookie("access_token", access, httponly=True, secure=True, samesite="none", max_age=43200, path="/")
+    response.set_cookie("refresh_token", refresh, httponly=True, secure=True, samesite="none", max_age=604800, path="/")
+
+# ---------------- Models ----------------
+Role = Literal["admin", "manager", "sales_rep"]
+UnitType = Literal["each", "sq_ft", "linear_ft", "hour"]
+QuoteStatus = Literal["draft", "sent", "accepted", "rejected", "invoiced"]
+InvoiceStatus = Literal["unpaid", "partial", "paid"]
+
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str
+    name: str
+    role: Role = "sales_rep"
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: Role
+
+class UserUpdate(BaseModel):
+    name: Optional[str] = None
+    role: Optional[Role] = None
+    password: Optional[str] = None
+
+class ProductIn(BaseModel):
+    name: str
+    description: Optional[str] = ""
+    category: str
+    unit_type: UnitType
+    retail_price: float = Field(ge=0)
+    cost_price: float = Field(default=0, ge=0)
+    active: bool = True
+
+class ProductOut(ProductIn):
+    id: str
+    created_at: str
+    image_path: Optional[str] = None
+
+class LineItem(BaseModel):
+    product_id: str
+    name: str
+    description: Optional[str] = ""
+    category: str
+    unit_type: UnitType
+    unit_price: float
+    quantity: float
+    image_path: Optional[str] = None
+
+class CustomerInfo(BaseModel):
+    name: str
+    email: Optional[str] = ""
+    phone: Optional[str] = ""
+    address: Optional[str] = ""
+    project_name: Optional[str] = ""
+
+class QuoteIn(BaseModel):
+    customer: CustomerInfo
+    line_items: List[LineItem]
+    discount_percent: float = Field(ge=0, le=100, default=0)
+    notes: Optional[str] = ""
+    valid_until: Optional[str] = None  # ISO date string
+    contract_template_id: Optional[str] = None
+
+class QuoteOut(BaseModel):
+    id: str
+    quote_number: str
+    status: QuoteStatus
+    customer: CustomerInfo
+    line_items: List[LineItem]
+    total_retail: float
+    discount_percent: float
+    sales_price: float
+    notes: Optional[str]
+    valid_until: Optional[str]
+    contract_template_id: Optional[str]
+    created_by: str
+    created_by_name: str
+    created_at: str
+    updated_at: str
+
+class StatusUpdate(BaseModel):
+    status: QuoteStatus
+
+class InvoiceOut(BaseModel):
+    id: str
+    invoice_number: str
+    quote_id: str
+    quote_number: str
+    customer: CustomerInfo
+    total_retail: float
+    discount_percent: float
+    sales_price: float
+    amount_paid: float
+    status: InvoiceStatus
+    created_at: str
+
+class PaymentIn(BaseModel):
+    amount: float
+
+# ---------------- App ----------------
+app = FastAPI()
 api_router = APIRouter(prefix="/api")
 
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ---------------- Auth routes ----------------
+@api_router.post("/auth/register")
+async def register(payload: RegisterIn, response: Response):
+    email = payload.email.lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    doc = {
+        "email": email,
+        "password_hash": hash_password(payload.password),
+        "name": payload.name,
+        "role": payload.role,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    result = await db.users.insert_one(doc)
+    uid = str(result.inserted_id)
+    access = create_access_token(uid, email, payload.role)
+    refresh = create_refresh_token(uid)
+    set_auth_cookies(response, access, refresh)
+    return {"id": uid, "email": email, "name": payload.name, "role": payload.role, "access_token": access}
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+@api_router.post("/auth/login")
+async def login(payload: LoginIn, response: Response, request: Request):
+    email = payload.email.lower()
+    ident = f"{request.client.host if request.client else 'unknown'}:{email}"
+    rec = await db.login_attempts.find_one({"identifier": ident})
+    if rec and rec.get("count", 0) >= 5 and (datetime.now(timezone.utc) - datetime.fromisoformat(rec["last"])).total_seconds() < 900:
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        await db.login_attempts.update_one(
+            {"identifier": ident},
+            {"$inc": {"count": 1}, "$set": {"last": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    await db.login_attempts.delete_one({"identifier": ident})
+    uid = str(user["_id"])
+    access = create_access_token(uid, email, user["role"])
+    refresh = create_refresh_token(uid)
+    set_auth_cookies(response, access, refresh)
+    return {"id": uid, "email": email, "name": user["name"], "role": user["role"], "access_token": access}
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+@api_router.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"ok": True}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+@api_router.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return {"id": user["id"], "email": user["email"], "name": user["name"], "role": user["role"]}
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+# ---------------- Users (admin) ----------------
+@api_router.get("/users")
+async def list_users(_: dict = Depends(require_role("admin"))):
+    users = await db.users.find({}).to_list(1000)
+    return [{"id": str(u["_id"]), "email": u["email"], "name": u["name"], "role": u["role"], "created_at": u.get("created_at", "")} for u in users]
 
-# Include the router in the main app
+@api_router.post("/users")
+async def create_user(payload: RegisterIn, _: dict = Depends(require_role("admin"))):
+    email = payload.email.lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="Email already exists")
+    doc = {"email": email, "password_hash": hash_password(payload.password), "name": payload.name, "role": payload.role, "created_at": datetime.now(timezone.utc).isoformat()}
+    r = await db.users.insert_one(doc)
+    return {"id": str(r.inserted_id), "email": email, "name": payload.name, "role": payload.role}
+
+@api_router.patch("/users/{user_id}")
+async def update_user(user_id: str, payload: UserUpdate, _: dict = Depends(require_role("admin"))):
+    upd = {}
+    if payload.name is not None: upd["name"] = payload.name
+    if payload.role is not None: upd["role"] = payload.role
+    if payload.password: upd["password_hash"] = hash_password(payload.password)
+    if not upd:
+        raise HTTPException(400, "Nothing to update")
+    await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": upd})
+    return {"ok": True}
+
+@api_router.delete("/users/{user_id}")
+async def delete_user(user_id: str, current: dict = Depends(require_role("admin"))):
+    if current["id"] == user_id:
+        raise HTTPException(400, "Cannot delete yourself")
+    await db.users.delete_one({"_id": ObjectId(user_id)})
+    return {"ok": True}
+
+# ---------------- Products ----------------
+@api_router.get("/products")
+async def list_products(category: Optional[str] = None, active_only: bool = True, _: dict = Depends(get_current_user)):
+    q = {}
+    if active_only:
+        q["active"] = True
+    if category:
+        q["category"] = category
+    docs = await db.products.find(q).sort("name", 1).to_list(2000)
+    return [_product_out(d) for d in docs]
+
+@api_router.get("/products/categories")
+async def list_categories(_: dict = Depends(get_current_user)):
+    cats = await db.products.distinct("category")
+    return sorted([c for c in cats if c])
+
+@api_router.post("/products")
+async def create_product(payload: ProductIn, _: dict = Depends(require_role("admin"))):
+    doc = payload.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    r = await db.products.insert_one(doc)
+    doc["_id"] = r.inserted_id
+    return _product_out(doc)
+
+@api_router.patch("/products/{product_id}")
+async def update_product(product_id: str, payload: ProductIn, _: dict = Depends(require_role("admin"))):
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": payload.model_dump()})
+    doc = await db.products.find_one({"_id": ObjectId(product_id)})
+    return _product_out(doc)
+
+@api_router.delete("/products/{product_id}")
+async def delete_product(product_id: str, _: dict = Depends(require_role("admin"))):
+    await db.products.delete_one({"_id": ObjectId(product_id)})
+    return {"ok": True}
+
+def _product_out(d):
+    return {
+        "id": str(d["_id"]),
+        "name": d["name"],
+        "description": d.get("description", ""),
+        "category": d["category"],
+        "unit_type": d["unit_type"],
+        "retail_price": d["retail_price"],
+        "cost_price": d.get("cost_price", 0),
+        "active": d.get("active", True),
+        "created_at": d.get("created_at", ""),
+        "image_path": d.get("image_path"),
+    }
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+EXT_BY_TYPE = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+@api_router.post("/products/{product_id}/image")
+async def upload_product_image(product_id: str, file: UploadFile = File(...), user: dict = Depends(require_role("admin"))):
+    ct = (file.content_type or "").lower()
+    if ct not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(400, "Only JPEG, PNG, or WEBP allowed")
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(400, "Max 5MB image")
+    ext = EXT_BY_TYPE[ct]
+    path = f"{APP_NAME}/products/{product_id}/{uuid.uuid4()}.{ext}"
+    result = put_object(path, data, ct)
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": {"image_path": result["path"], "image_content_type": ct}})
+    return {"image_path": result["path"]}
+
+@api_router.delete("/products/{product_id}/image")
+async def remove_product_image(product_id: str, _: dict = Depends(require_role("admin"))):
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$unset": {"image_path": "", "image_content_type": ""}})
+    return {"ok": True}
+
+@api_router.get("/products/{product_id}/image")
+async def get_product_image(product_id: str, request: Request, auth: Optional[str] = Query(None)):
+    # Allow either Authorization header / cookie or ?auth= for use in <img src>
+    if auth:
+        await _user_from_token(auth)
+    else:
+        await get_current_user(request)
+    doc = await db.products.find_one({"_id": ObjectId(product_id)})
+    if not doc or not doc.get("image_path"):
+        raise HTTPException(404, "No image")
+    data, content_type = get_object(doc["image_path"])
+    return Response(content=data, media_type=doc.get("image_content_type") or content_type, headers={"Cache-Control": "private, max-age=3600"})
+
+# ---------------- Contract templates ----------------
+@api_router.get("/contract-templates")
+async def list_templates(_: dict = Depends(get_current_user)):
+    docs = await db.contract_templates.find({"is_deleted": {"$ne": True}}).to_list(200)
+    return [{"id": str(d["_id"]), "name": d["name"], "storage_path": d["storage_path"], "size": d.get("size", 0), "created_at": d.get("created_at", "")} for d in docs]
+
+@api_router.post("/contract-templates")
+async def upload_template(file: UploadFile = File(...), name: str = Query(...), user: dict = Depends(require_role("admin"))):
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(400, "PDF files only")
+    data = await file.read()
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(400, "Max 10MB")
+    path = f"{APP_NAME}/contracts/{user['id']}/{uuid.uuid4()}.pdf"
+    result = put_object(path, data, "application/pdf")
+    doc = {"name": name, "storage_path": result["path"], "size": result["size"], "uploaded_by": user["id"], "created_at": datetime.now(timezone.utc).isoformat(), "is_deleted": False}
+    r = await db.contract_templates.insert_one(doc)
+    return {"id": str(r.inserted_id), "name": name, "storage_path": result["path"], "size": result["size"]}
+
+@api_router.delete("/contract-templates/{tpl_id}")
+async def delete_template(tpl_id: str, _: dict = Depends(require_role("admin"))):
+    await db.contract_templates.update_one({"_id": ObjectId(tpl_id)}, {"$set": {"is_deleted": True}})
+    return {"ok": True}
+
+# ---------------- Quotes ----------------
+async def _next_number(counter: str, prefix: str) -> str:
+    rec = await db.counters.find_one_and_update({"_id": counter}, {"$inc": {"seq": 1}}, upsert=True, return_document=True)
+    seq = rec.get("seq", 1) if rec else 1
+    return f"{prefix}-{datetime.now().year}-{seq:04d}"
+
+def _compute_totals(line_items, discount_percent):
+    total_retail = round(sum(li["unit_price"] * li["quantity"] for li in line_items), 2)
+    sales_price = round(total_retail * (1 - discount_percent / 100.0), 2)
+    return total_retail, sales_price
+
+def _check_discount(user, discount_percent):
+    cap = DISCOUNT_CAPS.get(user["role"], 0)
+    if discount_percent > cap:
+        raise HTTPException(403, f"Your role allows max {cap}% discount")
+
+@api_router.get("/quotes")
+async def list_quotes(status: Optional[str] = None, user: dict = Depends(get_current_user)):
+    q = {}
+    if user["role"] == "sales_rep":
+        q["created_by"] = user["id"]
+    if status:
+        q["status"] = status
+    docs = await db.quotes.find(q).sort("created_at", -1).to_list(1000)
+    return [_quote_out(d) for d in docs]
+
+@api_router.get("/quotes/stats")
+async def quote_stats(user: dict = Depends(get_current_user)):
+    q = {}
+    if user["role"] == "sales_rep":
+        q["created_by"] = user["id"]
+    pipeline = [{"$match": q}, {"$group": {"_id": "$status", "count": {"$sum": 1}, "total": {"$sum": "$sales_price"}}}]
+    out = {"draft": {"count": 0, "total": 0}, "sent": {"count": 0, "total": 0}, "accepted": {"count": 0, "total": 0}, "rejected": {"count": 0, "total": 0}, "invoiced": {"count": 0, "total": 0}}
+    async for row in db.quotes.aggregate(pipeline):
+        out[row["_id"]] = {"count": row["count"], "total": round(row["total"], 2)}
+    return out
+
+@api_router.get("/quotes/{quote_id}")
+async def get_quote(quote_id: str, user: dict = Depends(get_current_user)):
+    doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and doc["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    return _quote_out(doc)
+
+@api_router.post("/quotes")
+async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user)):
+    _check_discount(user, payload.discount_percent)
+    line_items = [li.model_dump() for li in payload.line_items]
+    total_retail, sales_price = _compute_totals(line_items, payload.discount_percent)
+    quote_number = await _next_number("quote", "Q")
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {
+        "quote_number": quote_number,
+        "status": "draft",
+        "customer": payload.customer.model_dump(),
+        "line_items": line_items,
+        "total_retail": total_retail,
+        "discount_percent": payload.discount_percent,
+        "sales_price": sales_price,
+        "notes": payload.notes or "",
+        "valid_until": payload.valid_until,
+        "contract_template_id": payload.contract_template_id,
+        "created_by": user["id"],
+        "created_by_name": user["name"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    r = await db.quotes.insert_one(doc)
+    doc["_id"] = r.inserted_id
+    return _quote_out(doc)
+
+@api_router.patch("/quotes/{quote_id}")
+async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get_current_user)):
+    existing = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and existing["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    _check_discount(user, payload.discount_percent)
+    line_items = [li.model_dump() for li in payload.line_items]
+    total_retail, sales_price = _compute_totals(line_items, payload.discount_percent)
+    upd = {
+        "customer": payload.customer.model_dump(),
+        "line_items": line_items,
+        "total_retail": total_retail,
+        "discount_percent": payload.discount_percent,
+        "sales_price": sales_price,
+        "notes": payload.notes or "",
+        "valid_until": payload.valid_until,
+        "contract_template_id": payload.contract_template_id,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.quotes.update_one({"_id": ObjectId(quote_id)}, {"$set": upd})
+    doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    return _quote_out(doc)
+
+@api_router.post("/quotes/{quote_id}/status")
+async def set_status(quote_id: str, payload: StatusUpdate, user: dict = Depends(get_current_user)):
+    existing = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and existing["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    await db.quotes.update_one({"_id": ObjectId(quote_id)}, {"$set": {"status": payload.status, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    return {"ok": True}
+
+@api_router.delete("/quotes/{quote_id}")
+async def delete_quote(quote_id: str, user: dict = Depends(get_current_user)):
+    existing = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and existing["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    await db.quotes.delete_one({"_id": ObjectId(quote_id)})
+    return {"ok": True}
+
+def _quote_out(d):
+    return {
+        "id": str(d["_id"]),
+        "quote_number": d["quote_number"],
+        "status": d["status"],
+        "customer": d["customer"],
+        "line_items": d["line_items"],
+        "total_retail": d["total_retail"],
+        "discount_percent": d["discount_percent"],
+        "sales_price": d["sales_price"],
+        "notes": d.get("notes", ""),
+        "valid_until": d.get("valid_until"),
+        "contract_template_id": d.get("contract_template_id"),
+        "created_by": d["created_by"],
+        "created_by_name": d.get("created_by_name", ""),
+        "created_at": d["created_at"],
+        "updated_at": d.get("updated_at", d["created_at"]),
+    }
+
+# ---------------- PDF generation ----------------
+def _build_quote_pdf(quote: dict) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=LETTER, rightMargin=0.6*inch, leftMargin=0.6*inch, topMargin=0.6*inch, bottomMargin=0.6*inch)
+    styles = getSampleStyleSheet()
+    primary = colors.HexColor("#2B4C3B")
+    accent = colors.HexColor("#C07C5B")
+    text_secondary = colors.HexColor("#57534E")
+
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], textColor=primary, fontSize=22, leading=26, spaceAfter=4)
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], textColor=primary, fontSize=14, leading=18, spaceBefore=12, spaceAfter=6)
+    body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=10, leading=14, textColor=colors.HexColor("#1C1917"))
+    small = ParagraphStyle("small", parent=styles["BodyText"], fontSize=9, textColor=text_secondary)
+
+    elements = []
+    cust = quote["customer"]
+    elements.append(Paragraph("REMODEL PRO — PROJECT QUOTE", h1))
+    elements.append(Paragraph(f"Quote #{quote['quote_number']} &nbsp;&nbsp;|&nbsp;&nbsp; Issued {quote['created_at'][:10]}", small))
+    if quote.get("valid_until"):
+        elements.append(Paragraph(f"Valid until: {quote['valid_until']}", small))
+    elements.append(Spacer(1, 14))
+
+    # Customer block
+    cust_data = [
+        ["Prepared For:", "Project:"],
+        [cust.get("name", ""), cust.get("project_name", "") or "-"],
+        [cust.get("address", "") or "", cust.get("phone", "") or ""],
+        [cust.get("email", "") or "", ""],
+    ]
+    t = Table(cust_data, colWidths=[3.5*inch, 3.5*inch])
+    t.setStyle(TableStyle([
+        ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
+        ("TEXTCOLOR", (0,0), (-1,0), text_secondary),
+        ("FONTSIZE", (0,0), (-1,-1), 10),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 4),
+    ]))
+    elements.append(t)
+    elements.append(Spacer(1, 12))
+
+    # Scope of work - NO itemized prices!
+    elements.append(Paragraph("Scope of Work", h2))
+    rows = [["#", "Photo", "Description", "Category", "Quantity"]]
+    for i, li in enumerate(quote["line_items"], 1):
+        desc = li["name"] + (f" — {li['description']}" if li.get("description") else "")
+        unit_label = {"each": "ea", "sq_ft": "sq ft", "linear_ft": "lin ft", "hour": "hr"}.get(li["unit_type"], li["unit_type"])
+        photo_cell = ""
+        img_path = li.get("image_path")
+        if img_path:
+            try:
+                img_bytes, _ = get_object(img_path)
+                photo_cell = RLImage(io.BytesIO(img_bytes), width=0.7*inch, height=0.7*inch, kind="proportional")
+            except Exception:
+                photo_cell = ""
+        rows.append([str(i), photo_cell, desc, li["category"], f"{li['quantity']:g} {unit_label}"])
+    tbl = Table(rows, colWidths=[0.35*inch, 0.85*inch, 3.5*inch, 1.2*inch, 1.1*inch], repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), primary),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
+        ("FONTSIZE", (0,0), (-1,-1), 10),
+        ("GRID", (0,0), (-1,-1), 0.4, colors.HexColor("#E5E0D8")),
+        ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F9F8F6")]),
+        ("LEFTPADDING", (0,0), (-1,-1), 6),
+        ("RIGHTPADDING", (0,0), (-1,-1), 6),
+        ("TOPPADDING", (0,0), (-1,-1), 6),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+    ]))
+    elements.append(tbl)
+    elements.append(Spacer(1, 16))
+
+    # Pricing summary (ONLY total retail, discount, sales price)
+    elements.append(Paragraph("Investment Summary", h2))
+    pricing = [
+        ["Total Retail Price", f"${quote['total_retail']:,.2f}"],
+        [f"Discount ({quote['discount_percent']:.2f}%)", f"- ${quote['total_retail'] - quote['sales_price']:,.2f}"],
+        ["Agreed Sales Price", f"${quote['sales_price']:,.2f}"],
+    ]
+    pt = Table(pricing, colWidths=[5.0*inch, 2.0*inch])
+    pt.setStyle(TableStyle([
+        ("FONTSIZE", (0,0), (-1,-1), 11),
+        ("ALIGN", (1,0), (1,-1), "RIGHT"),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+        ("TOPPADDING", (0,0), (-1,-1), 6),
+        ("LINEBELOW", (0,0), (-1,1), 0.4, colors.HexColor("#E5E0D8")),
+        ("BACKGROUND", (0,2), (-1,2), primary),
+        ("TEXTCOLOR", (0,2), (-1,2), colors.white),
+        ("FONTNAME", (0,2), (-1,2), "Helvetica-Bold"),
+    ]))
+    elements.append(pt)
+
+    if quote.get("notes"):
+        elements.append(Spacer(1, 14))
+        elements.append(Paragraph("Notes", h2))
+        elements.append(Paragraph(quote["notes"].replace("\n", "<br/>"), body))
+
+    elements.append(Spacer(1, 22))
+    elements.append(Paragraph("Signatures", h2))
+    sig = [
+        ["Customer Signature", "Date", "Authorized Representative", "Date"],
+        ["_________________________", "____________", "_________________________", "____________"],
+    ]
+    st = Table(sig, colWidths=[2.2*inch, 1.0*inch, 2.2*inch, 1.0*inch])
+    st.setStyle(TableStyle([
+        ("FONTSIZE", (0,0), (-1,-1), 9),
+        ("TEXTCOLOR", (0,0), (-1,0), text_secondary),
+        ("TOPPADDING", (0,1), (-1,1), 18),
+    ]))
+    elements.append(st)
+
+    doc.build(elements)
+    buf.seek(0)
+    return buf.read()
+
+DEFAULT_CONTRACT_TERMS = """REMODEL PRO — STANDARD CONTRACT TERMS
+
+1. Acceptance: This quote constitutes an offer to perform the scope of work described, valid for the period stated above. Customer acceptance is indicated by signature.
+
+2. Payment Terms: A deposit of 30% of the Agreed Sales Price is due upon signing. Progress payments are required at agreed milestones. Final payment is due upon substantial completion.
+
+3. Change Orders: Any change to the agreed scope must be documented in a written change order signed by both parties prior to execution. Additional fees may apply.
+
+4. Materials & Workmanship: All work shall be performed in a workmanlike manner in accordance with applicable building codes. Materials are warranted as supplied by the manufacturer.
+
+5. Limited Warranty: Contractor warrants its labor against defects for one (1) year from completion. Manufacturer warranties pass through to the customer.
+
+6. Site Conditions: Customer shall provide reasonable access to the work area, electricity, and water. Concealed or unforeseen conditions may require change orders.
+
+7. Cancellation: Customer may cancel within 3 business days of signing. Cancellations after work begins are subject to reimbursement of materials and labor incurred.
+
+8. Indemnification & Insurance: Contractor shall maintain general liability and workers' compensation insurance. Each party shall be responsible for its own negligent acts.
+
+9. Dispute Resolution: Any dispute arising under this contract shall first be addressed through good-faith negotiation. Unresolved disputes shall be submitted to binding arbitration.
+
+10. Entire Agreement: This document, together with the attached quote, constitutes the entire agreement between the parties and supersedes all prior discussions."""
+
+def _build_terms_pdf() -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=LETTER, rightMargin=0.6*inch, leftMargin=0.6*inch, topMargin=0.7*inch, bottomMargin=0.6*inch)
+    styles = getSampleStyleSheet()
+    primary = colors.HexColor("#2B4C3B")
+    h1 = ParagraphStyle("h1", parent=styles["Heading1"], textColor=primary, fontSize=18, leading=22, spaceAfter=10)
+    body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=10, leading=14)
+    elements = [Paragraph("Contract Terms & Conditions", h1)]
+    for para in DEFAULT_CONTRACT_TERMS.split("\n\n"):
+        elements.append(Paragraph(para.replace("\n", "<br/>"), body))
+        elements.append(Spacer(1, 6))
+    doc.build(elements)
+    buf.seek(0)
+    return buf.read()
+
+def _merge_pdfs(*pdf_bytes_list: bytes) -> bytes:
+    writer = PdfWriter()
+    for b in pdf_bytes_list:
+        reader = PdfReader(io.BytesIO(b))
+        for page in reader.pages:
+            writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    return out.read()
+
+@api_router.get("/quotes/{quote_id}/pdf")
+async def quote_pdf(quote_id: str, request: Request, auth: Optional[str] = Query(None)):
+    # Support either cookie or ?auth=token for in-browser PDF view
+    if auth and not request.cookies.get("access_token"):
+        request.cookies.__setitem__ = lambda *a, **k: None  # noop
+    user = await get_current_user(request) if not auth else await _user_from_token(auth)
+    doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and doc["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    quote_pdf_bytes = _build_quote_pdf(doc)
+
+    parts = [quote_pdf_bytes]
+    tpl_id = doc.get("contract_template_id")
+    if tpl_id:
+        tpl = await db.contract_templates.find_one({"_id": ObjectId(tpl_id), "is_deleted": {"$ne": True}})
+        if tpl:
+            tpl_bytes, _ = get_object(tpl["storage_path"])
+            parts.append(tpl_bytes)
+    else:
+        parts.append(_build_terms_pdf())
+    final = _merge_pdfs(*parts)
+    return StreamingResponse(io.BytesIO(final), media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="quote-{doc["quote_number"]}.pdf"'})
+
+async def _user_from_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALG])
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(401, "User not found")
+        return {"id": str(user["_id"]), "email": user["email"], "name": user["name"], "role": user["role"]}
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+
+# ---------------- Invoices ----------------
+@api_router.get("/invoices")
+async def list_invoices(user: dict = Depends(get_current_user)):
+    q = {}
+    if user["role"] == "sales_rep":
+        q["created_by"] = user["id"]
+    docs = await db.invoices.find(q).sort("created_at", -1).to_list(1000)
+    return [_invoice_out(d) for d in docs]
+
+@api_router.get("/invoices/{invoice_id}")
+async def get_invoice(invoice_id: str, user: dict = Depends(get_current_user)):
+    doc = await db.invoices.find_one({"_id": ObjectId(invoice_id)})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and doc.get("created_by") != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    return _invoice_out(doc)
+
+@api_router.post("/quotes/{quote_id}/invoice")
+async def create_invoice_from_quote(quote_id: str, user: dict = Depends(get_current_user)):
+    q = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not q:
+        raise HTTPException(404, "Quote not found")
+    if user["role"] == "sales_rep" and q["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    existing = await db.invoices.find_one({"quote_id": str(q["_id"])})
+    if existing:
+        return _invoice_out(existing)
+    number = await _next_number("invoice", "INV")
+    doc = {
+        "invoice_number": number,
+        "quote_id": str(q["_id"]),
+        "quote_number": q["quote_number"],
+        "customer": q["customer"],
+        "total_retail": q["total_retail"],
+        "discount_percent": q["discount_percent"],
+        "sales_price": q["sales_price"],
+        "amount_paid": 0.0,
+        "status": "unpaid",
+        "created_by": q["created_by"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    r = await db.invoices.insert_one(doc)
+    await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"status": "invoiced"}})
+    doc["_id"] = r.inserted_id
+    return _invoice_out(doc)
+
+@api_router.post("/invoices/{invoice_id}/payments")
+async def add_payment(invoice_id: str, payload: PaymentIn, _: dict = Depends(get_current_user)):
+    inv = await db.invoices.find_one({"_id": ObjectId(invoice_id)})
+    if not inv:
+        raise HTTPException(404, "Not found")
+    new_paid = round(inv.get("amount_paid", 0) + payload.amount, 2)
+    if new_paid >= inv["sales_price"]:
+        new_paid = inv["sales_price"]
+        status = "paid"
+    elif new_paid > 0:
+        status = "partial"
+    else:
+        status = "unpaid"
+    await db.invoices.update_one({"_id": inv["_id"]}, {"$set": {"amount_paid": new_paid, "status": status}})
+    inv["amount_paid"] = new_paid
+    inv["status"] = status
+    return _invoice_out(inv)
+
+def _invoice_out(d):
+    return {
+        "id": str(d["_id"]),
+        "invoice_number": d["invoice_number"],
+        "quote_id": d["quote_id"],
+        "quote_number": d["quote_number"],
+        "customer": d["customer"],
+        "total_retail": d["total_retail"],
+        "discount_percent": d["discount_percent"],
+        "sales_price": d["sales_price"],
+        "amount_paid": d.get("amount_paid", 0),
+        "status": d.get("status", "unpaid"),
+        "created_at": d["created_at"],
+    }
+
+# ---------------- Settings ----------------
+@api_router.get("/settings/discount-caps")
+async def discount_caps(_: dict = Depends(get_current_user)):
+    return DISCOUNT_CAPS
+
+# ---------------- Bootstrap ----------------
+@app.on_event("startup")
+async def on_startup():
+    await db.users.create_index("email", unique=True)
+    await db.products.create_index([("category", 1), ("name", 1)])
+    await db.quotes.create_index([("created_at", -1)])
+    await db.invoices.create_index([("created_at", -1)])
+    await db.login_attempts.create_index("identifier")
+    # Seed admin
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    if not existing:
+        await db.users.insert_one({
+            "email": admin_email,
+            "password_hash": hash_password(admin_password),
+            "name": "Admin",
+            "role": "admin",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        logger.info(f"Seeded admin user: {admin_email}")
+    elif not verify_password(admin_password, existing["password_hash"]):
+        await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+        logger.info("Updated admin password from env")
+    # Seed sample products if empty
+    if await db.products.count_documents({}) == 0:
+        sample = [
+            {"name": "Quartz Countertop Installation", "description": "Premium quartz with edge profile", "category": "Kitchen", "unit_type": "sq_ft", "retail_price": 85.0, "cost_price": 45.0, "active": True},
+            {"name": "Custom Cabinet — Base", "description": "Solid wood base cabinet", "category": "Kitchen", "unit_type": "linear_ft", "retail_price": 320.0, "cost_price": 180.0, "active": True},
+            {"name": "Engineered Hardwood Flooring", "description": "Oak engineered hardwood, install + finish", "category": "Flooring", "unit_type": "sq_ft", "retail_price": 14.5, "cost_price": 7.25, "active": True},
+            {"name": "Porcelain Tile Floor", "description": "Large format porcelain, prep + install", "category": "Flooring", "unit_type": "sq_ft", "retail_price": 18.0, "cost_price": 9.5, "active": True},
+            {"name": "Full Bathroom Demolition", "description": "Tear-out and disposal", "category": "Bathroom", "unit_type": "each", "retail_price": 1800.0, "cost_price": 900.0, "active": True},
+            {"name": "Walk-in Tile Shower", "description": "Custom tile shower with glass enclosure", "category": "Bathroom", "unit_type": "each", "retail_price": 8500.0, "cost_price": 4200.0, "active": True},
+            {"name": "Licensed Electrical Work", "description": "Master electrician labor", "category": "Electrical", "unit_type": "hour", "retail_price": 145.0, "cost_price": 65.0, "active": True},
+            {"name": "Plumbing Rough-in", "description": "Per fixture rough-in", "category": "Plumbing", "unit_type": "each", "retail_price": 425.0, "cost_price": 180.0, "active": True},
+        ]
+        for s in sample:
+            s["created_at"] = datetime.now(timezone.utc).isoformat()
+        await db.products.insert_many(sample)
+        logger.info("Seeded sample products")
+    try:
+        init_storage()
+        logger.info("Storage initialized")
+    except Exception as e:
+        logger.error(f"Storage init failed: {e}")
+
+@app.on_event("shutdown")
+async def shutdown():
+    client.close()
+
+# Mount router and CORS
 app.include_router(api_router)
-
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -76,14 +898,3 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()

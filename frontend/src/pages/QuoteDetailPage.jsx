@@ -1,0 +1,296 @@
+import React, { useEffect, useState } from "react";
+import { useParams, useNavigate, Link } from "react-router-dom";
+import api, { API_BASE, formatApiErrorDetail } from "../lib/api";
+import { Download, Edit, Send, CheckCircle2, XCircle, Receipt, Eye } from "lucide-react";
+import { toast } from "sonner";
+import { StatusBadge } from "./DashboardPage";
+import ProductImage from "../components/ProductImage";
+
+const unitLabel = { each: "ea", sq_ft: "sq ft", linear_ft: "lin ft", hour: "hr" };
+const fmt = (n) =>
+  (n || 0).toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2 });
+
+export default function QuoteDetailPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [q, setQ] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const r = await api.get(`/quotes/${id}`);
+      setQ(r.data);
+    } catch {
+      toast.error("Could not load quote");
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    load(); // eslint-disable-next-line
+  }, [id]);
+
+  const setStatus = async (status) => {
+    await api.post(`/quotes/${id}/status`, { status });
+    toast.success(`Marked ${status}`);
+    load();
+  };
+
+  const downloadPdf = async () => {
+    try {
+      const token = localStorage.getItem("access_token");
+      const url = `${API_BASE}/quotes/${id}/pdf?auth=${encodeURIComponent(token)}`;
+      window.open(url, "_blank");
+    } catch (e) {
+      toast.error("PDF failed");
+    }
+  };
+
+  const createInvoice = async () => {
+    try {
+      const r = await api.post(`/quotes/${id}/invoice`);
+      toast.success("Invoice created");
+      navigate(`/invoices/${r.data.id}`);
+    } catch (e) {
+      toast.error(formatApiErrorDetail(e.response?.data?.detail) || "Failed");
+    }
+  };
+
+  if (loading || !q) {
+    return (
+      <div className="text-center py-20 text-[#57534E]" data-testid="quote-detail-loading">
+        Loading…
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6" data-testid="quote-detail-page">
+      <div className="flex items-end justify-between flex-wrap gap-4">
+        <div>
+          <div className="flex items-center gap-3">
+            <span className="text-xs uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Quote
+            </span>
+            <StatusBadge status={q.status} />
+          </div>
+          <h1 className="font-heading text-4xl font-extrabold mt-1 font-mono">
+            {q.quote_number}
+          </h1>
+          <p className="text-[#57534E] mt-1">
+            Customer view — itemized prices intentionally hidden.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Link
+            to={`/quotes/${id}/edit`}
+            data-testid="edit-quote-btn"
+            className="inline-flex items-center gap-2 bg-[#F3F0EA] hover:bg-[#E5E0D8] text-[#1C1917] px-4 py-2 rounded-md font-medium"
+          >
+            <Edit size={16} /> Edit
+          </Link>
+          <button
+            onClick={downloadPdf}
+            data-testid="download-pdf-btn"
+            className="inline-flex items-center gap-2 bg-[#C07C5B] hover:bg-[#A86A4C] text-white px-4 py-2 rounded-md font-medium"
+          >
+            <Download size={16} /> Quote + Contract PDF
+          </button>
+          {q.status === "draft" && (
+            <button
+              data-testid="mark-sent-btn"
+              onClick={() => setStatus("sent")}
+              className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+            >
+              <Send size={16} /> Mark Sent
+            </button>
+          )}
+          {q.status === "sent" && (
+            <>
+              <button
+                data-testid="mark-accepted-btn"
+                onClick={() => setStatus("accepted")}
+                className="inline-flex items-center gap-2 bg-[#3F6212] hover:bg-[#2F4D0E] text-white px-4 py-2 rounded-md font-medium"
+              >
+                <CheckCircle2 size={16} /> Accepted
+              </button>
+              <button
+                data-testid="mark-rejected-btn"
+                onClick={() => setStatus("rejected")}
+                className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#FDECEC] text-[#991B1B] px-4 py-2 rounded-md font-medium"
+              >
+                <XCircle size={16} /> Rejected
+              </button>
+            </>
+          )}
+          {q.status === "accepted" && (
+            <button
+              data-testid="create-invoice-btn"
+              onClick={createInvoice}
+              className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+            >
+              <Receipt size={16} /> Create Invoice
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Quote sheet (customer view) */}
+      <div className="bg-white border border-[#E5E0D8] rounded-md p-8 lg:p-10">
+        <div className="flex items-start justify-between flex-wrap gap-6">
+          <div>
+            <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">
+              Remodel Pro
+            </div>
+            <div className="text-sm text-[#57534E]">Project Quote</div>
+          </div>
+          <div className="text-right text-sm text-[#57534E]">
+            <div>
+              <span className="font-semibold text-[#1C1917]">Quote #</span>{" "}
+              <span className="font-mono">{q.quote_number}</span>
+            </div>
+            <div>Issued: {q.created_at.slice(0, 10)}</div>
+            {q.valid_until && <div>Valid until: {q.valid_until}</div>}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8">
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Prepared For
+            </div>
+            <div className="mt-2">
+              <div className="font-semibold">{q.customer.name}</div>
+              {q.customer.address && (
+                <div className="text-sm text-[#57534E]">{q.customer.address}</div>
+              )}
+              {q.customer.email && (
+                <div className="text-sm text-[#57534E]">{q.customer.email}</div>
+              )}
+              {q.customer.phone && (
+                <div className="text-sm text-[#57534E]">{q.customer.phone}</div>
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Project
+            </div>
+            <div className="mt-2 font-semibold">{q.customer.project_name || "—"}</div>
+          </div>
+        </div>
+
+        <div className="mt-8">
+          <h3 className="font-heading text-xl font-bold border-b border-[#E5E0D8] pb-2">
+            Scope of Work
+          </h3>
+          <table className="w-full text-sm mt-3 tabular">
+            <thead>
+              <tr className="text-left text-[#57534E]">
+                <th className="py-2 pr-2 w-8">#</th>
+                <th className="py-2 pr-2 w-20">Photo</th>
+                <th className="py-2 pr-2">Description</th>
+                <th className="py-2 pr-2">Category</th>
+                <th className="py-2 pr-2 text-right">Quantity</th>
+              </tr>
+            </thead>
+            <tbody>
+              {q.line_items.map((li, i) => (
+                <tr key={i} className="border-t border-[#E5E0D8]">
+                  <td className="py-2 pr-2 text-[#57534E]">{i + 1}</td>
+                  <td className="py-2 pr-2">
+                    <ProductImage
+                      productId={li.product_id}
+                      hasImage={!!li.image_path}
+                      alt={li.name}
+                      className="w-14 h-14 rounded-md border border-[#E5E0D8]"
+                    />
+                  </td>
+                  <td className="py-2 pr-2">
+                    <div className="font-medium">{li.name}</div>
+                    {li.description && (
+                      <div className="text-xs text-[#57534E]">{li.description}</div>
+                    )}
+                  </td>
+                  <td className="py-2 pr-2">
+                    <span className="text-xs text-[#C07C5B] font-semibold uppercase tracking-wide">
+                      {li.category}
+                    </span>
+                  </td>
+                  <td className="py-2 pr-2 text-right">
+                    {li.quantity} {unitLabel[li.unit_type]}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="summary-box p-4">
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Total Retail Price
+            </div>
+            <div
+              className="font-heading text-2xl font-extrabold mt-1 tabular"
+              data-testid="preview-total-retail"
+            >
+              {fmt(q.total_retail)}
+            </div>
+          </div>
+          <div className="summary-box p-4">
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Discount
+            </div>
+            <div
+              className="font-heading text-2xl font-extrabold mt-1 text-[#C07C5B] tabular"
+              data-testid="preview-discount"
+            >
+              {q.discount_percent.toFixed(2)}%
+            </div>
+            <div className="text-xs text-[#57534E] mt-1">
+              − {fmt(q.total_retail - q.sales_price)}
+            </div>
+          </div>
+          <div className="bg-[#2B4C3B] text-white rounded-md p-4">
+            <div className="text-[10px] uppercase tracking-[0.15em] text-white/70 font-bold">
+              Agreed Sales Price
+            </div>
+            <div
+              className="font-heading text-2xl font-extrabold mt-1 tabular"
+              data-testid="preview-sales-price"
+            >
+              {fmt(q.sales_price)}
+            </div>
+          </div>
+        </div>
+
+        {q.notes && (
+          <div className="mt-8">
+            <h3 className="font-heading text-xl font-bold border-b border-[#E5E0D8] pb-2">
+              Notes
+            </h3>
+            <p className="mt-3 text-sm text-[#1C1917] whitespace-pre-line">{q.notes}</p>
+          </div>
+        )}
+
+        <div className="mt-12 grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+          <div>
+            <div className="border-b border-[#1C1917] h-10" />
+            <div className="text-[#57534E] mt-1">Customer Signature & Date</div>
+          </div>
+          <div>
+            <div className="border-b border-[#1C1917] h-10" />
+            <div className="text-[#57534E] mt-1">Authorized Representative & Date</div>
+          </div>
+        </div>
+
+        <div className="mt-8 text-xs text-[#57534E] flex items-center gap-2">
+          <Eye size={12} /> Note for internal users: itemized prices are intentionally hidden on
+          this quote sheet and the generated PDF.
+        </div>
+      </div>
+    </div>
+  );
+}
