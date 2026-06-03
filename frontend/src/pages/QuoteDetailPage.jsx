@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api, { API_BASE, formatApiErrorDetail } from "../lib/api";
-import { Download, Edit, Send, CheckCircle2, XCircle, Receipt, Eye } from "lucide-react";
+import { Download, Edit, Send, CheckCircle2, XCircle, Receipt, Eye, Link2, PenLine, RotateCcw, X } from "lucide-react";
 import { toast } from "sonner";
 import { StatusBadge } from "./DashboardPage";
 import ProductImage from "../components/ProductImage";
+import SignaturePad from "../components/SignaturePad";
 
 const unitLabel = { each: "ea", sq_ft: "sq ft", linear_ft: "lin ft", hour: "hr" };
 const fmt = (n) =>
@@ -15,6 +16,7 @@ export default function QuoteDetailPage() {
   const navigate = useNavigate();
   const [q, setQ] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [signOpen, setSignOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -52,6 +54,31 @@ export default function QuoteDetailPage() {
       const r = await api.post(`/quotes/${id}/invoice`);
       toast.success("Invoice created");
       navigate(`/invoices/${r.data.id}`);
+    } catch (e) {
+      toast.error(formatApiErrorDetail(e.response?.data?.detail) || "Failed");
+    }
+  };
+
+  const signingUrl = q?.signing_token
+    ? `${window.location.origin}/sign/${q.signing_token}`
+    : null;
+
+  const copyLink = async () => {
+    if (!signingUrl) return;
+    try {
+      await navigator.clipboard.writeText(signingUrl);
+      toast.success("Signing link copied to clipboard");
+    } catch {
+      window.prompt("Copy this signing link:", signingUrl);
+    }
+  };
+
+  const rotateLink = async () => {
+    if (!confirm("Generate a new signing link? The current link will stop working.")) return;
+    try {
+      await api.post(`/quotes/${id}/rotate-signing-token`);
+      toast.success("New signing link generated");
+      load();
     } catch (e) {
       toast.error(formatApiErrorDetail(e.response?.data?.detail) || "Failed");
     }
@@ -97,6 +124,24 @@ export default function QuoteDetailPage() {
           >
             <Download size={16} /> Quote + Contract PDF
           </button>
+          {!q.signature && q.status !== "rejected" && (
+            <>
+              <button
+                onClick={copyLink}
+                data-testid="copy-signing-link-btn"
+                className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#1C1917] px-4 py-2 rounded-md font-medium"
+              >
+                <Link2 size={16} /> Copy Signing Link
+              </button>
+              <button
+                onClick={() => setSignOpen(true)}
+                data-testid="open-sign-modal-btn"
+                className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+              >
+                <PenLine size={16} /> Sign In Person
+              </button>
+            </>
+          )}
           {q.status === "draft" && (
             <button
               data-testid="mark-sent-btn"
@@ -277,8 +322,28 @@ export default function QuoteDetailPage() {
 
         <div className="mt-12 grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
           <div>
-            <div className="border-b border-[#1C1917] h-10" />
-            <div className="text-[#57534E] mt-1">Customer Signature & Date</div>
+            {q.signature ? (
+              <div className="h-20 flex items-end">
+                <img
+                  src={`${API_BASE}/quotes/${id}/signature.png?auth=${encodeURIComponent(localStorage.getItem("access_token") || "")}`}
+                  alt="Customer signature"
+                  className="h-16 max-w-full object-contain border-b border-[#1C1917] pb-1"
+                  data-testid="quote-signature-image"
+                />
+              </div>
+            ) : (
+              <div className="border-b border-[#1C1917] h-10" />
+            )}
+            <div className="text-[#57534E] mt-1">
+              {q.signature ? (
+                <>
+                  <span className="font-semibold text-[#1C1917]">{q.signature.signer_name}</span>{" "}
+                  · {new Date(q.signature.signed_at).toLocaleString()}
+                </>
+              ) : (
+                "Customer Signature & Date"
+              )}
+            </div>
           </div>
           <div>
             <div className="border-b border-[#1C1917] h-10" />
@@ -286,9 +351,154 @@ export default function QuoteDetailPage() {
           </div>
         </div>
 
+        {!q.signature && q.status !== "rejected" && signingUrl && (
+          <div className="mt-8 bg-[#F9F8F6] border border-[#E5E0D8] rounded-md p-4 flex flex-wrap items-center gap-3">
+            <Link2 size={16} className="text-[#2B4C3B] shrink-0" />
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-bold uppercase tracking-[0.15em] text-[#57534E]">
+                Customer Signing Link
+              </div>
+              <div className="font-mono text-sm text-[#1C1917] truncate" data-testid="signing-link">
+                {signingUrl}
+              </div>
+            </div>
+            <button
+              onClick={copyLink}
+              className="text-sm bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-3 py-1.5 rounded-md font-medium"
+              data-testid="copy-signing-link-inline"
+            >
+              Copy
+            </button>
+            <button
+              onClick={rotateLink}
+              title="Rotate the signing link"
+              className="text-sm bg-white border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#1C1917] px-3 py-1.5 rounded-md font-medium inline-flex items-center gap-1"
+              data-testid="rotate-signing-link"
+            >
+              <RotateCcw size={12} /> Rotate
+            </button>
+          </div>
+        )}
+
         <div className="mt-8 text-xs text-[#57534E] flex items-center gap-2">
           <Eye size={12} /> Note for internal users: itemized prices are intentionally hidden on
           this quote sheet and the generated PDF.
+        </div>
+      </div>
+
+      {signOpen && (
+        <InPersonSignModal
+          quote={q}
+          onClose={() => setSignOpen(false)}
+          onSigned={() => {
+            setSignOpen(false);
+            load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function InPersonSignModal({ quote, onClose, onSigned }) {
+  const [signerName, setSignerName] = useState(quote.customer?.name || "");
+  const [signatureData, setSignatureData] = useState(null);
+  const [agreed, setAgreed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async () => {
+    if (!signerName.trim()) return toast.error("Enter the customer's name");
+    if (!signatureData) return toast.error("Customer must sign");
+    if (!agreed) return toast.error("Customer must confirm agreement");
+    setSubmitting(true);
+    try {
+      // Re-use the same public signing endpoint via the signing_token
+      await fetch(`${API_BASE}/public/quotes/${quote.signing_token}/sign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signer_name: signerName.trim(), signature_data_url: signatureData }),
+      }).then(async (r) => {
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          throw new Error(d.detail || "Failed");
+        }
+      });
+      toast.success("Quote signed");
+      onSigned();
+    } catch (e) {
+      toast.error(typeof e.message === "string" ? e.message : "Failed");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-md w-full max-w-xl p-6 shadow-lg"
+        data-testid="in-person-sign-modal"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="font-heading text-2xl font-bold">In-Person Signature</h3>
+          <button onClick={onClose} className="p-1 hover:bg-[#F3F0EA] rounded">
+            <X size={18} />
+          </button>
+        </div>
+        <p className="text-sm text-[#57534E]">
+          Hand the device to the customer to sign. Sales price:{" "}
+          <strong>{fmt(quote.sales_price)}</strong>
+        </p>
+        <div className="mt-4 space-y-3">
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold mb-1">
+              Customer Full Legal Name
+            </div>
+            <input
+              value={signerName}
+              onChange={(e) => setSignerName(e.target.value)}
+              className="bg-white border border-[#E5E0D8] rounded-md px-3 py-2 w-full"
+              data-testid="in-person-signer-name"
+            />
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] font-bold mb-1">
+              Signature
+            </div>
+            <SignaturePad onChange={setSignatureData} testId="in-person-signature-pad" />
+          </div>
+          <label className="flex items-start gap-2 text-sm cursor-pointer">
+            <input
+              type="checkbox"
+              checked={agreed}
+              onChange={(e) => setAgreed(e.target.checked)}
+              data-testid="in-person-agree"
+              className="mt-0.5"
+            />
+            <span>
+              Customer confirms agreement with the scope and the agreed sales price of{" "}
+              <strong>{fmt(quote.sales_price)}</strong> and the attached contract terms.
+            </span>
+          </label>
+        </div>
+        <div className="flex justify-end gap-2 mt-6">
+          <button
+            onClick={onClose}
+            className="bg-[#F3F0EA] hover:bg-[#E5E0D8] px-4 py-2 rounded-md font-medium"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={submit}
+            disabled={submitting}
+            data-testid="in-person-submit-btn"
+            className="bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-5 py-2 rounded-md font-medium disabled:opacity-50"
+          >
+            {submitting ? "Submitting…" : "Sign & Accept"}
+          </button>
         </div>
       </div>
     </div>

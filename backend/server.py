@@ -6,6 +6,7 @@ load_dotenv(ROOT_DIR / '.env')
 import os
 import io
 import uuid
+import base64
 import logging
 import secrets
 import requests
@@ -202,6 +203,10 @@ class QuoteOut(BaseModel):
 
 class StatusUpdate(BaseModel):
     status: QuoteStatus
+
+class SignatureIn(BaseModel):
+    signer_name: str = Field(min_length=1, max_length=200)
+    signature_data_url: str  # data:image/png;base64,...
 
 class InvoiceOut(BaseModel):
     id: str
@@ -484,6 +489,8 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
         "notes": payload.notes or "",
         "valid_until": payload.valid_until,
         "contract_template_id": payload.contract_template_id,
+        "signing_token": secrets.token_urlsafe(24),
+        "signature": None,
         "created_by": user["id"],
         "created_by_name": user["name"],
         "created_at": now,
@@ -538,6 +545,81 @@ async def delete_quote(quote_id: str, user: dict = Depends(get_current_user)):
     await db.quotes.delete_one({"_id": ObjectId(quote_id)})
     return {"ok": True}
 
+@api_router.post("/quotes/{quote_id}/rotate-signing-token")
+async def rotate_signing_token(quote_id: str, user: dict = Depends(get_current_user)):
+    existing = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not existing:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and existing["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    token = secrets.token_urlsafe(24)
+    await db.quotes.update_one({"_id": existing["_id"]}, {"$set": {"signing_token": token, "signature": None}})
+    return {"signing_token": token}
+
+# ---------------- Public signing (no auth) ----------------
+@api_router.get("/public/quotes/{token}")
+async def public_get_quote(token: str):
+    doc = await db.quotes.find_one({"signing_token": token})
+    if not doc:
+        raise HTTPException(404, "Quote not found")
+    return _public_quote_out(doc)
+
+@api_router.post("/public/quotes/{token}/sign")
+async def public_sign_quote(token: str, payload: SignatureIn, request: Request):
+    doc = await db.quotes.find_one({"signing_token": token})
+    if not doc:
+        raise HTTPException(404, "Quote not found")
+    if doc.get("signature"):
+        raise HTTPException(400, "Quote already signed")
+    if doc.get("status") == "rejected":
+        raise HTTPException(400, "Quote is no longer available")
+    # Parse data URL
+    data_url = payload.signature_data_url
+    if not data_url.startswith("data:image/png;base64,"):
+        raise HTTPException(400, "Signature must be a PNG data URL")
+    try:
+        b64 = data_url.split(",", 1)[1]
+        png_bytes = base64.b64decode(b64)
+    except Exception:
+        raise HTTPException(400, "Invalid signature data")
+    if len(png_bytes) > 500_000:
+        raise HTTPException(400, "Signature too large")
+    quote_id = str(doc["_id"])
+    path = f"{APP_NAME}/signatures/{quote_id}/{uuid.uuid4()}.png"
+    put_object(path, png_bytes, "image/png")
+    ip = request.client.host if request.client else "unknown"
+    signature = {
+        "signer_name": payload.signer_name.strip(),
+        "signed_at": datetime.now(timezone.utc).isoformat(),
+        "ip": ip,
+        "storage_path": path,
+    }
+    await db.quotes.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"signature": signature, "status": "accepted", "updated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    return {"ok": True, "signature": signature}
+
+@api_router.get("/public/quotes/{token}/signature.png")
+async def public_signature_image(token: str):
+    doc = await db.quotes.find_one({"signing_token": token})
+    if not doc or not doc.get("signature"):
+        raise HTTPException(404, "No signature")
+    data, ct = get_object(doc["signature"]["storage_path"])
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+@api_router.get("/quotes/{quote_id}/signature.png")
+async def authed_signature_image(quote_id: str, request: Request, auth: Optional[str] = Query(None)):
+    if auth:
+        await _user_from_token(auth)
+    else:
+        await get_current_user(request)
+    doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not doc or not doc.get("signature"):
+        raise HTTPException(404, "No signature")
+    data, _ = get_object(doc["signature"]["storage_path"])
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
 def _quote_out(d):
     return {
         "id": str(d["_id"]),
@@ -551,10 +633,31 @@ def _quote_out(d):
         "notes": d.get("notes", ""),
         "valid_until": d.get("valid_until"),
         "contract_template_id": d.get("contract_template_id"),
+        "signing_token": d.get("signing_token"),
+        "signature": d.get("signature"),
         "created_by": d["created_by"],
         "created_by_name": d.get("created_by_name", ""),
         "created_at": d["created_at"],
         "updated_at": d.get("updated_at", d["created_at"]),
+    }
+
+def _public_quote_out(d):
+    """Same as _quote_out but excludes internal fields for public/customer view."""
+    return {
+        "id": str(d["_id"]),
+        "quote_number": d["quote_number"],
+        "status": d["status"],
+        "customer": d["customer"],
+        "line_items": d["line_items"],
+        "total_retail": d["total_retail"],
+        "discount_percent": d["discount_percent"],
+        "sales_price": d["sales_price"],
+        "notes": d.get("notes", ""),
+        "valid_until": d.get("valid_until"),
+        "signing_token": d.get("signing_token"),
+        "signature": d.get("signature"),
+        "created_at": d["created_at"],
+        "company": {"name": "Remodel Pro"},
     }
 
 # ---------------- PDF generation ----------------
@@ -655,17 +758,34 @@ def _build_quote_pdf(quote: dict) -> bytes:
 
     elements.append(Spacer(1, 22))
     elements.append(Paragraph("Signatures", h2))
+    sig_record = quote.get("signature")
+    customer_sig_cell = "_________________________"
+    customer_date_cell = "____________"
+    customer_caption = "Customer Signature"
+    if sig_record:
+        try:
+            sig_bytes, _ = get_object(sig_record["storage_path"])
+            customer_sig_cell = RLImage(io.BytesIO(sig_bytes), width=2.0*inch, height=0.7*inch, kind="proportional")
+        except Exception:
+            customer_sig_cell = sig_record.get("signer_name", "Signed electronically")
+        customer_date_cell = sig_record.get("signed_at", "")[:10]
+        customer_caption = f"Customer Signature — {sig_record.get('signer_name', '')}"
     sig = [
-        ["Customer Signature", "Date", "Authorized Representative", "Date"],
-        ["_________________________", "____________", "_________________________", "____________"],
+        [customer_caption, "Date", "Authorized Representative", "Date"],
+        [customer_sig_cell, customer_date_cell, "_________________________", "____________"],
     ]
     st = Table(sig, colWidths=[2.2*inch, 1.0*inch, 2.2*inch, 1.0*inch])
     st.setStyle(TableStyle([
         ("FONTSIZE", (0,0), (-1,-1), 9),
         ("TEXTCOLOR", (0,0), (-1,0), text_secondary),
-        ("TOPPADDING", (0,1), (-1,1), 18),
+        ("VALIGN", (0,1), (-1,1), "BOTTOM"),
+        ("TOPPADDING", (0,1), (-1,1), 6),
     ]))
     elements.append(st)
+    if sig_record:
+        elements.append(Spacer(1, 6))
+        meta = f"Signed electronically by {sig_record.get('signer_name','')} on {sig_record.get('signed_at','')[:19].replace('T',' ')} UTC · IP {sig_record.get('ip','')}"
+        elements.append(Paragraph(f"<font size=8 color='#57534E'>{meta}</font>", body))
 
     doc.build(elements)
     buf.seek(0)
@@ -721,10 +841,8 @@ def _merge_pdfs(*pdf_bytes_list: bytes) -> bytes:
 
 @api_router.get("/quotes/{quote_id}/pdf")
 async def quote_pdf(quote_id: str, request: Request, auth: Optional[str] = Query(None)):
-    # Support either cookie or ?auth=token for in-browser PDF view
-    if auth and not request.cookies.get("access_token"):
-        request.cookies.__setitem__ = lambda *a, **k: None  # noop
-    user = await get_current_user(request) if not auth else await _user_from_token(auth)
+    # Support either cookie/header or ?auth=token (for in-browser PDF view)
+    user = await _user_from_token(auth) if auth else await get_current_user(request)
     doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
     if not doc:
         raise HTTPException(404, "Not found")
@@ -845,8 +963,12 @@ async def on_startup():
     await db.users.create_index("email", unique=True)
     await db.products.create_index([("category", 1), ("name", 1)])
     await db.quotes.create_index([("created_at", -1)])
+    await db.quotes.create_index("signing_token", unique=True, sparse=True)
     await db.invoices.create_index([("created_at", -1)])
     await db.login_attempts.create_index("identifier")
+    # Backfill signing tokens on existing quotes
+    async for q in db.quotes.find({"signing_token": {"$exists": False}}, {"_id": 1}):
+        await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"signing_token": secrets.token_urlsafe(24)}})
     # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
