@@ -15,6 +15,7 @@ import UsersPage from "./pages/UsersPage";
 import ContractsPage from "./pages/ContractsPage";
 import { InvoicesListPage, InvoiceDetailPage } from "./pages/InvoicesPages";
 import PublicSignPage from "./pages/PublicSignPage";
+import AboutPage from "./pages/AboutPage";
 
 function Protected({ children, roles }) {
   const { user, loading } = useAuth();
@@ -38,6 +39,7 @@ function App() {
           <Toaster position="top-right" richColors />
           <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/about" element={<AboutPage />} />
             <Route path="/sign/:token" element={<PublicSignPage />} />
             <Route path="/" element={<Protected><DashboardPage /></Protected>} />
             <Route path="/quotes" element={<Protected><QuotesListPage /></Protected>} />

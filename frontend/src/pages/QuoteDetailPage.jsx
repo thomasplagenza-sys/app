@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api, { API_BASE, formatApiErrorDetail } from "../lib/api";
-import { Download, Edit, Send, CheckCircle2, XCircle, Receipt, Eye, Link2, PenLine, RotateCcw, X } from "lucide-react";
+import { Download, Edit, Send, CheckCircle2, XCircle, Receipt, Eye, Link2, PenLine, RotateCcw, X, Mail, Activity } from "lucide-react";
 import { toast } from "sonner";
 import { StatusBadge } from "./DashboardPage";
 import ProductImage from "../components/ProductImage";
 import SignaturePad from "../components/SignaturePad";
+import QuoteTimeline from "../components/QuoteTimeline";
 
 const unitLabel = { each: "ea", sq_ft: "sq ft", linear_ft: "lin ft", hour: "hr" };
 const fmt = (n) =>
@@ -84,6 +85,24 @@ export default function QuoteDetailPage() {
     }
   };
 
+  const emailToCustomer = async () => {
+    const overrideEmail = q.customer?.email
+      ? null
+      : prompt("Customer doesn't have an email on file. Enter one to send the quote:");
+    if (overrideEmail === "") return;
+    try {
+      const r = await api.post(`/quotes/${id}/send-to-customer`, {
+        app_url: window.location.origin,
+        override_email: overrideEmail || undefined,
+      });
+      toast.success(`Quote emailed to ${r.data.recipient}`);
+      load();
+    } catch (e) {
+      toast.error(formatApiErrorDetail(e.response?.data?.detail) || "Failed to send email");
+      load();
+    }
+  };
+
   if (loading || !q) {
     return (
       <div className="text-center py-20 text-[#57534E]" data-testid="quote-detail-loading">
@@ -127,6 +146,13 @@ export default function QuoteDetailPage() {
           {!q.signature && q.status !== "rejected" && (
             <>
               <button
+                onClick={emailToCustomer}
+                data-testid="email-customer-btn"
+                className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+              >
+                <Mail size={16} /> Email to Customer
+              </button>
+              <button
                 onClick={copyLink}
                 data-testid="copy-signing-link-btn"
                 className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#1C1917] px-4 py-2 rounded-md font-medium"
@@ -136,7 +162,7 @@ export default function QuoteDetailPage() {
               <button
                 onClick={() => setSignOpen(true)}
                 data-testid="open-sign-modal-btn"
-                className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+                className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#1C1917] px-4 py-2 rounded-md font-medium"
               >
                 <PenLine size={16} /> Sign In Person
               </button>
@@ -146,7 +172,7 @@ export default function QuoteDetailPage() {
             <button
               data-testid="mark-sent-btn"
               onClick={() => setStatus("sent")}
-              className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium"
+              className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#1C1917] px-4 py-2 rounded-md font-medium"
             >
               <Send size={16} /> Mark Sent
             </button>
@@ -383,6 +409,20 @@ export default function QuoteDetailPage() {
         <div className="mt-8 text-xs text-[#57534E] flex items-center gap-2">
           <Eye size={12} /> Note for internal users: itemized prices are intentionally hidden on
           this quote sheet and the generated PDF.
+        </div>
+      </div>
+
+      {/* Activity timeline */}
+      <div className="bg-white border border-[#E5E0D8] rounded-md p-6 lg:p-8">
+        <div className="flex items-center gap-2">
+          <Activity size={18} className="text-[#2B4C3B]" />
+          <h2 className="font-heading text-xl font-bold">Activity Timeline</h2>
+        </div>
+        <p className="text-xs text-[#57534E] mt-1">
+          Audit log of everything that's happened with this quote — visible only to internal users.
+        </p>
+        <div className="mt-4">
+          <QuoteTimeline events={q.events || []} />
         </div>
       </div>
 

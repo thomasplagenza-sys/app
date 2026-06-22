@@ -11,6 +11,7 @@ import {
   FilePlus,
   Hammer,
   ScrollText,
+  Info,
 } from "lucide-react";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
@@ -74,6 +75,11 @@ export default function AppLayout({ children }) {
               <NavItem to="/users" icon={Users} label="Users" testid="nav-users" />
             </>
           )}
+
+          <div className="text-[10px] uppercase tracking-[0.15em] text-[#57534E] px-3 mt-6 mb-2">
+            Company
+          </div>
+          <NavItem to="/about" icon={Info} label="About" testid="nav-about" />
         </nav>
 
         <div className="border-t border-[#E5E0D8] p-3">

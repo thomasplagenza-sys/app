@@ -7,9 +7,11 @@ import os
 import io
 import uuid
 import base64
+import asyncio
 import logging
 import secrets
 import requests
+import resend
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Annotated, Literal
 
@@ -63,6 +65,89 @@ def get_object(path: str):
 
 # ---------------- Auth helpers ----------------
 JWT_ALG = "HS256"
+
+# ---------------- Resend Email ----------------
+resend.api_key = os.environ.get("RESEND_API_KEY") or ""
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL") or "Remodel Pro <onboarding@resend.dev>"
+
+def _email_template(quote: dict, signing_url: str) -> str:
+    cust_name = (quote.get("customer") or {}).get("name") or "there"
+    project = (quote.get("customer") or {}).get("project_name") or "your project"
+    qno = quote.get("quote_number", "")
+    sales = f"${quote.get('sales_price', 0):,.2f}"
+    return f"""<!doctype html><html><body style="margin:0;padding:0;background:#F9F8F6;font-family:Helvetica,Arial,sans-serif;color:#1C1917;">
+<table width="100%" cellpadding="0" cellspacing="0" border="0" style="padding:32px 0;">
+  <tr><td align="center">
+    <table width="560" cellpadding="0" cellspacing="0" border="0" style="background:#FFFFFF;border:1px solid #E5E0D8;border-radius:6px;overflow:hidden;">
+      <tr><td style="background:#2B4C3B;color:#FFFFFF;padding:24px 28px;">
+        <div style="font-size:22px;font-weight:800;">Remodel Pro</div>
+        <div style="font-size:13px;opacity:0.8;margin-top:2px;">Your project quote is ready to review</div>
+      </td></tr>
+      <tr><td style="padding:28px;">
+        <p style="font-size:15px;line-height:1.5;margin:0 0 14px;">Hi {cust_name},</p>
+        <p style="font-size:15px;line-height:1.5;margin:0 0 14px;">
+          Thank you for the opportunity to work on <strong>{project}</strong>. Your personalized quote
+          <strong style="font-family:Menlo,Consolas,monospace;">{qno}</strong> is ready to view, and you can sign it online — no printing required.
+        </p>
+        <table cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;width:100%;">
+          <tr><td style="background:#F3F0EA;border:1px solid #E5E0D8;border-radius:6px;padding:16px;">
+            <div style="font-size:11px;letter-spacing:0.15em;text-transform:uppercase;color:#57534E;font-weight:700;">Agreed Sales Price</div>
+            <div style="font-size:26px;font-weight:800;color:#2B4C3B;margin-top:4px;">{sales}</div>
+          </td></tr>
+        </table>
+        <table cellpadding="0" cellspacing="0" border="0" align="center"><tr><td style="border-radius:6px;background:#2B4C3B;">
+          <a href="{signing_url}" style="display:inline-block;padding:14px 28px;color:#FFFFFF;font-size:15px;font-weight:700;text-decoration:none;">Review &amp; Sign Quote →</a>
+        </td></tr></table>
+        <p style="font-size:13px;color:#57534E;line-height:1.5;margin:18px 0 0;">
+          Or copy this link into your browser:<br/>
+          <a href="{signing_url}" style="color:#2B4C3B;word-break:break-all;">{signing_url}</a>
+        </p>
+        <p style="font-size:13px;color:#57534E;line-height:1.5;margin:18px 0 0;">
+          Questions? Just reply to this email and we'll get back to you right away.
+        </p>
+      </td></tr>
+      <tr><td style="background:#F9F8F6;padding:18px 28px;border-top:1px solid #E5E0D8;font-size:12px;color:#57534E;">
+        Remodel Pro · Quote &amp; Contract Suite
+      </td></tr>
+    </table>
+  </td></tr>
+</table>
+</body></html>"""
+
+async def send_quote_email(quote: dict, signing_url: str, recipient: str) -> dict:
+    """Send the quote email via Resend. Returns {ok, email_id?, error?}.
+    Never raises — caller decides how to react."""
+    if not resend.api_key:
+        return {"ok": False, "error": "RESEND_API_KEY not configured"}
+    if not recipient or "@" not in recipient:
+        return {"ok": False, "error": "No customer email on file"}
+    params = {
+        "from": SENDER_EMAIL,
+        "to": [recipient],
+        "subject": f"Your Remodel Pro quote {quote.get('quote_number','')} is ready",
+        "html": _email_template(quote, signing_url),
+    }
+    try:
+        result = await asyncio.to_thread(resend.Emails.send, params)
+        return {"ok": True, "email_id": result.get("id") if isinstance(result, dict) else None}
+    except Exception as e:
+        logging.getLogger(__name__).error(f"Resend send failed: {e}")
+        return {"ok": False, "error": str(e)}
+
+# ---------------- Quote timeline ----------------
+async def add_quote_event(quote_id: ObjectId, event_type: str, *, actor_id: Optional[str] = None, actor_name: Optional[str] = None, meta: Optional[dict] = None):
+    event = {
+        "id": str(uuid.uuid4()),
+        "type": event_type,
+        "actor_id": actor_id,
+        "actor_name": actor_name or ("System" if actor_id is None else None),
+        "meta": meta or {},
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.quotes.update_one({"_id": quote_id}, {"$push": {"events": event}})
+    return event
+
+
 
 def hash_password(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
@@ -491,6 +576,7 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
         "contract_template_id": payload.contract_template_id,
         "signing_token": secrets.token_urlsafe(24),
         "signature": None,
+        "events": [],
         "created_by": user["id"],
         "created_by_name": user["name"],
         "created_at": now,
@@ -498,6 +584,8 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
     }
     r = await db.quotes.insert_one(doc)
     doc["_id"] = r.inserted_id
+    await add_quote_event(doc["_id"], "created", actor_id=user["id"], actor_name=user["name"])
+    doc = await db.quotes.find_one({"_id": doc["_id"]})
     return _quote_out(doc)
 
 @api_router.patch("/quotes/{quote_id}")
@@ -532,8 +620,50 @@ async def set_status(quote_id: str, payload: StatusUpdate, user: dict = Depends(
         raise HTTPException(404, "Not found")
     if user["role"] == "sales_rep" and existing["created_by"] != user["id"]:
         raise HTTPException(403, "Forbidden")
+    if existing["status"] == payload.status:
+        return {"ok": True}
     await db.quotes.update_one({"_id": ObjectId(quote_id)}, {"$set": {"status": payload.status, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    await add_quote_event(
+        ObjectId(quote_id),
+        "status_changed",
+        actor_id=user["id"],
+        actor_name=user["name"],
+        meta={"from": existing["status"], "to": payload.status},
+    )
     return {"ok": True}
+
+class SendToCustomerIn(BaseModel):
+    app_url: str
+    override_email: Optional[str] = None
+
+@api_router.post("/quotes/{quote_id}/send-to-customer")
+async def send_to_customer(quote_id: str, payload: SendToCustomerIn, user: dict = Depends(get_current_user)):
+    doc = await db.quotes.find_one({"_id": ObjectId(quote_id)})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user["role"] == "sales_rep" and doc["created_by"] != user["id"]:
+        raise HTTPException(403, "Forbidden")
+    recipient = (payload.override_email or doc["customer"].get("email") or "").strip()
+    if not recipient or "@" not in recipient:
+        raise HTTPException(400, "Customer has no email on file. Add one or provide an override.")
+    base = payload.app_url.rstrip("/")
+    signing_url = f"{base}/sign/{doc['signing_token']}"
+    result = await send_quote_email(doc, signing_url, recipient)
+    # Always emit an event with the outcome
+    await add_quote_event(
+        doc["_id"],
+        "emailed" if result["ok"] else "email_failed",
+        actor_id=user["id"],
+        actor_name=user["name"],
+        meta={"recipient": recipient, "error": result.get("error"), "email_id": result.get("email_id")},
+    )
+    # Flip status → sent if it was draft/rejected
+    if doc["status"] in ("draft", "rejected"):
+        await db.quotes.update_one({"_id": doc["_id"]}, {"$set": {"status": "sent", "updated_at": datetime.now(timezone.utc).isoformat()}})
+        await add_quote_event(doc["_id"], "status_changed", actor_id=user["id"], actor_name=user["name"], meta={"from": doc["status"], "to": "sent"})
+    if not result["ok"]:
+        raise HTTPException(400, f"Email could not be sent: {result.get('error')}")
+    return {"ok": True, "email_id": result.get("email_id"), "recipient": recipient}
 
 @api_router.delete("/quotes/{quote_id}")
 async def delete_quote(quote_id: str, user: dict = Depends(get_current_user)):
@@ -558,10 +688,16 @@ async def rotate_signing_token(quote_id: str, user: dict = Depends(get_current_u
 
 # ---------------- Public signing (no auth) ----------------
 @api_router.get("/public/quotes/{token}")
-async def public_get_quote(token: str):
+async def public_get_quote(token: str, request: Request):
     doc = await db.quotes.find_one({"signing_token": token})
     if not doc:
         raise HTTPException(404, "Quote not found")
+    # First-view tracking: emit one "viewed" event the very first time the link is opened
+    has_viewed = any(e.get("type") == "viewed" for e in (doc.get("events") or []))
+    if not has_viewed:
+        ip = request.client.host if request.client else "unknown"
+        ua = request.headers.get("user-agent", "")[:200]
+        await add_quote_event(doc["_id"], "viewed", actor_id=None, actor_name="Customer", meta={"ip": ip, "user_agent": ua})
     return _public_quote_out(doc)
 
 @api_router.post("/public/quotes/{token}/sign")
@@ -597,6 +733,13 @@ async def public_sign_quote(token: str, payload: SignatureIn, request: Request):
     await db.quotes.update_one(
         {"_id": doc["_id"]},
         {"$set": {"signature": signature, "status": "accepted", "updated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    await add_quote_event(
+        doc["_id"],
+        "signed",
+        actor_id=None,
+        actor_name=payload.signer_name.strip(),
+        meta={"ip": ip, "signer_name": payload.signer_name.strip()},
     )
     return {"ok": True, "signature": signature}
 
@@ -635,6 +778,7 @@ def _quote_out(d):
         "contract_template_id": d.get("contract_template_id"),
         "signing_token": d.get("signing_token"),
         "signature": d.get("signature"),
+        "events": d.get("events", []),
         "created_by": d["created_by"],
         "created_by_name": d.get("created_by_name", ""),
         "created_at": d["created_at"],
@@ -916,6 +1060,13 @@ async def create_invoice_from_quote(quote_id: str, user: dict = Depends(get_curr
     }
     r = await db.invoices.insert_one(doc)
     await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"status": "invoiced"}})
+    await add_quote_event(
+        q["_id"],
+        "invoiced",
+        actor_id=user["id"],
+        actor_name=user["name"],
+        meta={"invoice_id": str(r.inserted_id), "invoice_number": number},
+    )
     doc["_id"] = r.inserted_id
     return _invoice_out(doc)
 
@@ -969,6 +1120,19 @@ async def on_startup():
     # Backfill signing tokens on existing quotes
     async for q in db.quotes.find({"signing_token": {"$exists": False}}, {"_id": 1}):
         await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"signing_token": secrets.token_urlsafe(24)}})
+    # Backfill events array
+    async for q in db.quotes.find({"events": {"$exists": False}}, {"_id": 1, "created_at": 1, "created_by": 1, "created_by_name": 1}):
+        initial = [{
+            "id": str(uuid.uuid4()),
+            "type": "created",
+            "actor_id": q.get("created_by"),
+            "actor_name": q.get("created_by_name", "Unknown"),
+            "meta": {},
+            "at": q.get("created_at", datetime.now(timezone.utc).isoformat()),
+        }]
+        await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"events": initial}})
+    # Reload Resend key in case it changed
+    resend.api_key = os.environ.get("RESEND_API_KEY") or ""
     # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")

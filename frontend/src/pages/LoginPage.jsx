@@ -115,6 +115,11 @@ export default function LoginPage() {
               Default admin: <span className="font-mono">admin@remodelpro.com</span> /{" "}
               <span className="font-mono">Admin@123</span>
             </p>
+            <div className="text-center mt-4 pt-4 border-t border-[#E5E0D8]">
+              <a href="/about" className="text-xs text-[#2B4C3B] hover:underline font-medium" data-testid="login-about-link">
+                Learn about Remodel Pro →
+              </a>
+            </div>
           </div>
         </form>
       </div>
