@@ -92,8 +92,12 @@ export default function PublicSignPage() {
               <Hammer size={18} />
             </div>
             <div>
-              <div className="font-heading font-bold leading-none">Remodel Pro</div>
-              <div className="text-xs text-[#57534E] mt-1">Secure customer quote</div>
+              <div className="font-heading font-bold leading-none" data-testid="public-company-name">
+                {quote.company?.name || "Your Contractor"}
+              </div>
+              <div className="text-xs text-[#57534E] mt-1">
+                {quote.company?.tagline || "Secure customer quote"}
+              </div>
             </div>
           </div>
           <div className="flex items-center gap-2 text-xs text-[#57534E]">
@@ -134,11 +138,26 @@ export default function PublicSignPage() {
         <section className="bg-white border border-[#E5E0D8] rounded-md p-6 lg:p-10">
           <div className="flex items-start justify-between flex-wrap gap-4">
             <div>
-              <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">Remodel Pro</div>
-              <div className="text-sm text-[#57534E]">Project Quote</div>
+              <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">
+                {quote.company?.name || "Your Contractor"}
+              </div>
+              {quote.company?.tagline && (
+                <div className="text-sm text-[#57534E]">{quote.company.tagline}</div>
+              )}
+              <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
+                {quote.company?.address && <div>{quote.company.address}</div>}
+                <div className="flex flex-wrap gap-x-3">
+                  {quote.company?.phone && <span>{quote.company.phone}</span>}
+                  {quote.company?.email && <span>{quote.company.email}</span>}
+                  {quote.company?.website && <span>{quote.company.website}</span>}
+                </div>
+              </div>
             </div>
             <div className="text-right text-sm text-[#57534E]">
-              <div>
+              <div className="text-xs uppercase tracking-[0.15em] text-[#57534E] font-bold">
+                Project Quote
+              </div>
+              <div className="mt-1">
                 <span className="font-semibold text-[#1C1917]">Quote #</span>{" "}
                 <span className="font-mono">{quote.quote_number}</span>
               </div>

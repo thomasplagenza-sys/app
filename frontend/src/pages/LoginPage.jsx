@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { useNavigate, Navigate } from "react-router-dom";
+import { useNavigate, Navigate, Link } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { Hammer } from "lucide-react";
 import { toast } from "sonner";
@@ -115,9 +115,12 @@ export default function LoginPage() {
               Default admin: <span className="font-mono">admin@remodelpro.com</span> /{" "}
               <span className="font-mono">Admin@123</span>
             </p>
-            <div className="text-center mt-4 pt-4 border-t border-[#E5E0D8]">
+            <div className="text-center mt-4 pt-4 border-t border-[#E5E0D8] space-y-2">
+              <Link to="/register" className="block text-sm text-[#2B4C3B] hover:underline font-semibold" data-testid="login-register-link">
+                New company? Create your workspace →
+              </Link>
               <a href="/about" className="text-xs text-[#2B4C3B] hover:underline font-medium" data-testid="login-about-link">
-                Learn about Remodel Pro →
+                Learn about Remodel Pro
               </a>
             </div>
           </div>

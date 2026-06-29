@@ -16,14 +16,19 @@ export default function QuoteDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [q, setQ] = useState(null);
+  const [company, setCompany] = useState(null);
   const [loading, setLoading] = useState(true);
   const [signOpen, setSignOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
     try {
-      const r = await api.get(`/quotes/${id}`);
+      const [r, c] = await Promise.all([
+        api.get(`/quotes/${id}`),
+        api.get("/company").catch(() => ({ data: null })),
+      ]);
       setQ(r.data);
+      setCompany(c.data);
     } catch {
       toast.error("Could not load quote");
     } finally {
@@ -211,13 +216,24 @@ export default function QuoteDetailPage() {
       <div className="bg-white border border-[#E5E0D8] rounded-md p-8 lg:p-10">
         <div className="flex items-start justify-between flex-wrap gap-6">
           <div>
-            <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">
-              Remodel Pro
+            <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]" data-testid="quote-company-name">
+              {company?.name || "Your Contractor"}
             </div>
-            <div className="text-sm text-[#57534E]">Project Quote</div>
+            {company?.tagline && <div className="text-sm text-[#57534E]">{company.tagline}</div>}
+            <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
+              {company?.address && <div>{company.address}</div>}
+              <div className="flex flex-wrap gap-x-3">
+                {company?.phone && <span>{company.phone}</span>}
+                {company?.email && <span>{company.email}</span>}
+                {company?.website && <span>{company.website}</span>}
+              </div>
+            </div>
           </div>
           <div className="text-right text-sm text-[#57534E]">
-            <div>
+            <div className="text-xs uppercase tracking-[0.15em] text-[#57534E] font-bold">
+              Project Quote
+            </div>
+            <div className="mt-1">
               <span className="font-semibold text-[#1C1917]">Quote #</span>{" "}
               <span className="font-mono">{q.quote_number}</span>
             </div>

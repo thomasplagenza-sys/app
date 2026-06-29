@@ -16,6 +16,8 @@ import ContractsPage from "./pages/ContractsPage";
 import { InvoicesListPage, InvoiceDetailPage } from "./pages/InvoicesPages";
 import PublicSignPage from "./pages/PublicSignPage";
 import AboutPage from "./pages/AboutPage";
+import RegisterCompanyPage from "./pages/RegisterCompanyPage";
+import CompanySettingsPage from "./pages/CompanySettingsPage";
 
 function Protected({ children, roles }) {
   const { user, loading } = useAuth();
@@ -39,6 +41,7 @@ function App() {
           <Toaster position="top-right" richColors />
           <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/register" element={<RegisterCompanyPage />} />
             <Route path="/about" element={<AboutPage />} />
             <Route path="/sign/:token" element={<PublicSignPage />} />
             <Route path="/" element={<Protected><DashboardPage /></Protected>} />
@@ -51,6 +54,7 @@ function App() {
             <Route path="/products" element={<Protected roles={["admin"]}><ProductsPage /></Protected>} />
             <Route path="/contracts" element={<Protected roles={["admin"]}><ContractsPage /></Protected>} />
             <Route path="/users" element={<Protected roles={["admin"]}><UsersPage /></Protected>} />
+            <Route path="/company" element={<Protected roles={["admin"]}><CompanySettingsPage /></Protected>} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </AuthProvider>

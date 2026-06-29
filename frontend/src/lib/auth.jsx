@@ -26,7 +26,20 @@ export const AuthProvider = ({ children }) => {
     try {
       const { data } = await api.post("/auth/login", { email, password });
       if (data.access_token) localStorage.setItem("access_token", data.access_token);
-      setUser({ id: data.id, email: data.email, name: data.name, role: data.role });
+      setUser({ id: data.id, email: data.email, name: data.name, role: data.role, company_id: data.company_id });
+      await refresh();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
+    }
+  };
+
+  const registerCompany = async (company_name, admin_name, admin_email, admin_password) => {
+    try {
+      const { data } = await api.post("/auth/register-company", { company_name, admin_name, admin_email, admin_password });
+      if (data.access_token) localStorage.setItem("access_token", data.access_token);
+      setUser({ id: data.id, email: data.email, name: data.name, role: data.role, company_id: data.company_id, company_name: data.company_name });
+      await refresh();
       return { ok: true };
     } catch (e) {
       return { ok: false, error: formatApiErrorDetail(e.response?.data?.detail) || e.message };
@@ -44,7 +57,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, refresh }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, refresh, registerCompany }}>
       {children}
     </AuthContext.Provider>
   );

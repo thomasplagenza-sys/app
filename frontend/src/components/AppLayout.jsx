@@ -12,6 +12,7 @@ import {
   Hammer,
   ScrollText,
   Info,
+  Building2,
 } from "lucide-react";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
@@ -44,14 +45,14 @@ export default function AppLayout({ children }) {
       <aside className="w-64 shrink-0 border-r border-[#E5E0D8] bg-white flex flex-col">
         <div className="px-5 py-6 border-b border-[#E5E0D8]">
           <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-md bg-[#2B4C3B] flex items-center justify-center text-white">
+            <div className="w-9 h-9 rounded-md bg-[#2B4C3B] flex items-center justify-center text-white shrink-0">
               <Hammer size={18} />
             </div>
-            <div>
-              <div className="font-heading font-bold text-[#1C1917] leading-none">
-                Remodel Pro
+            <div className="min-w-0 flex-1">
+              <div className="font-heading font-bold text-[#1C1917] leading-none truncate" data-testid="sidebar-company-name" title={user?.company_name || "Remodel Pro"}>
+                {user?.company_name || "Remodel Pro"}
               </div>
-              <div className="text-xs text-[#57534E] mt-1">Quote & Contract Suite</div>
+              <div className="text-xs text-[#57534E] mt-1">Powered by Remodel Pro</div>
             </div>
           </div>
         </div>
@@ -73,6 +74,7 @@ export default function AppLayout({ children }) {
               <NavItem to="/products" icon={Package} label="Products" testid="nav-products" />
               <NavItem to="/contracts" icon={ScrollText} label="Contracts" testid="nav-contracts" />
               <NavItem to="/users" icon={Users} label="Users" testid="nav-users" />
+              <NavItem to="/company" icon={Building2} label="Company" testid="nav-company" />
             </>
           )}
 
