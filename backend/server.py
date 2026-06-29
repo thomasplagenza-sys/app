@@ -69,6 +69,7 @@ JWT_ALG = "HS256"
 # ---------------- Resend Email ----------------
 resend.api_key = os.environ.get("RESEND_API_KEY") or ""
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL") or "Remodel Pro <onboarding@resend.dev>"
+REPLY_TO_EMAIL = os.environ.get("REPLY_TO_EMAIL") or ""
 
 def _email_template(quote: dict, signing_url: str, company: Optional[dict] = None) -> str:
     cust_name = (quote.get("customer") or {}).get("name") or "there"
@@ -142,6 +143,8 @@ async def send_quote_email(quote: dict, signing_url: str, recipient: str, compan
         "subject": f"Your {co_name} quote {quote.get('quote_number','')} is ready",
         "html": _email_template(quote, signing_url, company),
     }
+    if REPLY_TO_EMAIL:
+        params["reply_to"] = REPLY_TO_EMAIL
     try:
         result = await asyncio.to_thread(resend.Emails.send, params)
         return {"ok": True, "email_id": result.get("id") if isinstance(result, dict) else None}
@@ -791,12 +794,15 @@ async def _send_invitation_email(recipient: str, accept_url: str, hint: str, tie
 <p style="font-size:13px;color:#57534E;line-height:1.5;margin:18px 0 0;">Or copy this link:<br/><a href="{accept_url}" style="color:#2B4C3B;word-break:break-all;">{accept_url}</a></p>
 </td></tr></table></td></tr></table></body></html>"""
     try:
-        result = await asyncio.to_thread(resend.Emails.send, {
+        send_params = {
             "from": SENDER_EMAIL,
             "to": [recipient],
             "subject": "You're invited to Remodel Pro",
             "html": html,
-        })
+        }
+        if REPLY_TO_EMAIL:
+            send_params["reply_to"] = REPLY_TO_EMAIL
+        result = await asyncio.to_thread(resend.Emails.send, send_params)
         return {"ok": True, "email_id": result.get("id") if isinstance(result, dict) else None}
     except Exception as e:
         return {"ok": False, "error": str(e)}
