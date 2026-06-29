@@ -1,7 +1,7 @@
 import React, { useRef, useState } from "react";
 import api, { formatApiErrorDetail } from "../lib/api";
 import ProductImage from "./ProductImage";
-import { Upload, Trash2, Star, ArrowUp, ArrowDown, Save } from "lucide-react";
+import { Upload, Trash2, Star, GripVertical, Save } from "lucide-react";
 import { toast } from "sonner";
 
 /**
@@ -17,6 +17,8 @@ export default function ProductGalleryEditor({ productId, images, onChange }) {
   const [pendingCaption, setPendingCaption] = useState("");
   const [editingCaptions, setEditingCaptions] = useState({}); // {imgId: captionText}
   const [version, setVersion] = useState(0);
+  const [dragId, setDragId] = useState(null);
+  const [dragOverId, setDragOverId] = useState(null);
 
   const sorted = [...(images || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
 
@@ -87,6 +89,26 @@ export default function ProductGalleryEditor({ productId, images, onChange }) {
     }
   };
 
+  const reorderTo = async (sourceId, targetId) => {
+    if (sourceId === targetId) return;
+    // Build the new list, dropping `source` before `target`.
+    const next = [...sorted];
+    const srcIdx = next.findIndex((x) => x.id === sourceId);
+    if (srcIdx === -1) return;
+    const [moved] = next.splice(srcIdx, 1);
+    const tgtIdx = next.findIndex((x) => x.id === targetId);
+    next.splice(tgtIdx === -1 ? next.length : tgtIdx, 0, moved);
+    try {
+      // Persist new order — sequentially so we don't race
+      for (let i = 0; i < next.length; i++) {
+        await api.patch(`/products/${productId}/images/${next[i].id}`, { order: i + 1 });
+      }
+      await refreshFromServer();
+    } catch (e) {
+      toast.error("Reorder failed");
+    }
+  };
+
   const makePrimary = async (img) => {
     if (sorted[0]?.id === img.id) return;
     try {
@@ -127,17 +149,52 @@ export default function ProductGalleryEditor({ productId, images, onChange }) {
           const isPrimary = idx === 0;
           const captionDraft = editingCaptions[img.id] ?? img.caption ?? "";
           const dirty = editingCaptions[img.id] !== undefined && captionDraft !== (img.caption || "");
+          const isDragOver = dragOverId === img.id && dragId && dragId !== img.id;
           return (
-            <div key={img.id} className="border border-[#E5E0D8] rounded-md p-3 bg-white" data-testid={`gallery-photo-${img.id}`}>
+            <div
+              key={img.id}
+              draggable
+              onDragStart={(e) => {
+                setDragId(img.id);
+                e.dataTransfer.effectAllowed = "move";
+                try { e.dataTransfer.setData("text/plain", img.id); } catch {}
+              }}
+              onDragEnter={(e) => { e.preventDefault(); setDragOverId(img.id); }}
+              onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; }}
+              onDragLeave={() => setDragOverId((cur) => (cur === img.id ? null : cur))}
+              onDrop={(e) => {
+                e.preventDefault();
+                const sourceId = dragId || e.dataTransfer.getData("text/plain");
+                setDragId(null);
+                setDragOverId(null);
+                if (sourceId && sourceId !== img.id) reorderTo(sourceId, img.id);
+              }}
+              onDragEnd={() => { setDragId(null); setDragOverId(null); }}
+              className={`border rounded-md p-3 bg-white transition-colors ${
+                isDragOver ? "border-[#2B4C3B] ring-2 ring-[#2B4C3B]/20" : "border-[#E5E0D8]"
+              } ${dragId === img.id ? "opacity-50" : ""}`}
+              data-testid={`gallery-photo-${img.id}`}
+            >
               <div className="flex gap-3">
-                <ProductImage
-                  productId={productId}
-                  hasImage
-                  imageId={img.id}
-                  version={version}
-                  alt={img.caption || "Photo"}
-                  className="w-20 h-20 rounded-md border border-[#E5E0D8] shrink-0"
-                />
+                <div className="flex flex-col items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    className="text-[#A8A29E] cursor-grab active:cursor-grabbing"
+                    aria-label="Drag to reorder"
+                    data-testid={`drag-handle-${img.id}`}
+                    title="Drag to reorder"
+                  >
+                    <GripVertical size={14} />
+                  </button>
+                  <ProductImage
+                    productId={productId}
+                    hasImage
+                    imageId={img.id}
+                    version={version}
+                    alt={img.caption || "Photo"}
+                    className="w-20 h-20 rounded-md border border-[#E5E0D8]"
+                  />
+                </div>
                 <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex items-center gap-1 text-xs">
                     {isPrimary ? (
@@ -175,12 +232,6 @@ export default function ProductGalleryEditor({ productId, images, onChange }) {
                         <Save size={11} /> Save
                       </button>
                     )}
-                    <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0} className="p-1 text-[#57534E] hover:bg-[#F3F0EA] rounded disabled:opacity-30">
-                      <ArrowUp size={12} />
-                    </button>
-                    <button type="button" onClick={() => move(idx, 1)} disabled={idx === sorted.length - 1} className="p-1 text-[#57534E] hover:bg-[#F3F0EA] rounded disabled:opacity-30">
-                      <ArrowDown size={12} />
-                    </button>
                     <button
                       type="button"
                       onClick={() => remove(img)}

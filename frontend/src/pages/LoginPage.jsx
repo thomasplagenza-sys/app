@@ -12,7 +12,9 @@ export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  if (user && user !== false) return <Navigate to="/" replace />;
+  if (user && user !== false) {
+    return <Navigate to={user.role === "superadmin" ? "/platform" : "/"} replace />;
+  }
 
   const onSubmit = async (e) => {
     e.preventDefault();
@@ -22,7 +24,15 @@ export default function LoginPage() {
     setSubmitting(false);
     if (r.ok) {
       toast.success("Welcome back");
-      navigate("/");
+      // role is set in user state after refresh; reading from localStorage token would be flaky.
+      // Easiest: hard-navigate based on /auth/me which has refreshed already.
+      try {
+        const api = (await import("../lib/api")).default;
+        const me = await api.get("/auth/me");
+        navigate(me.data.role === "superadmin" ? "/platform" : "/");
+      } catch {
+        navigate("/");
+      }
     } else {
       setError(r.error);
     }
@@ -116,11 +126,11 @@ export default function LoginPage() {
               <span className="font-mono">Admin@123</span>
             </p>
             <div className="text-center mt-4 pt-4 border-t border-[#E5E0D8] space-y-2">
-              <Link to="/register" className="block text-sm text-[#2B4C3B] hover:underline font-semibold" data-testid="login-register-link">
-                New company? Create your workspace →
-              </Link>
+              <p className="text-xs text-[#57534E]">
+                New companies must be invited by the platform owner.
+              </p>
               <a href="/about" className="text-xs text-[#2B4C3B] hover:underline font-medium" data-testid="login-about-link">
-                Learn about Remodel Pro
+                Learn about Remodel Pro →
               </a>
             </div>
           </div>

@@ -17,6 +17,7 @@ import {
 import { useEffect, useState } from "react";
 import api from "../lib/api";
 import { CompanyLogo } from "./CompanyLogo";
+import SubscriptionBanner from "./SubscriptionBanner";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
   <NavLink
@@ -125,6 +126,7 @@ export default function AppLayout({ children }) {
       </aside>
 
       <main className="flex-1 overflow-x-hidden">
+        <SubscriptionBanner />
         <div className="max-w-[1400px] mx-auto px-8 py-8">{children}</div>
       </main>
     </div>
