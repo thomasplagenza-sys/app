@@ -4,6 +4,8 @@ import axios from "axios";
 import { API_BASE, formatApiErrorDetail } from "../lib/api";
 import SignaturePad from "../components/SignaturePad";
 import ProductImage from "../components/ProductImage";
+import { PaymentScheduleSummary } from "./QuoteDetailPage";
+import { PublicCompanyLogo } from "../components/CompanyLogo";
 import { CheckCircle2, Hammer, Lock, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 
@@ -88,9 +90,17 @@ export default function PublicSignPage() {
       <header className="bg-white border-b border-[#E5E0D8]">
         <div className="max-w-5xl mx-auto px-6 py-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-md bg-[#2B4C3B] text-white flex items-center justify-center">
-              <Hammer size={18} />
-            </div>
+            {quote.company?.has_logo ? (
+              <PublicCompanyLogo
+                token={token}
+                hasLogo
+                className="w-10 h-10 rounded-md border border-[#E5E0D8] bg-white p-0.5"
+              />
+            ) : (
+              <div className="w-10 h-10 rounded-md bg-[#2B4C3B] text-white flex items-center justify-center">
+                <Hammer size={18} />
+              </div>
+            )}
             <div>
               <div className="font-heading font-bold leading-none" data-testid="public-company-name">
                 {quote.company?.name || "Your Contractor"}
@@ -137,19 +147,28 @@ export default function PublicSignPage() {
         {/* Quote sheet */}
         <section className="bg-white border border-[#E5E0D8] rounded-md p-6 lg:p-10">
           <div className="flex items-start justify-between flex-wrap gap-4">
-            <div>
-              <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">
-                {quote.company?.name || "Your Contractor"}
-              </div>
-              {quote.company?.tagline && (
-                <div className="text-sm text-[#57534E]">{quote.company.tagline}</div>
+            <div className="flex items-start gap-4">
+              {quote.company?.has_logo && (
+                <PublicCompanyLogo
+                  token={token}
+                  hasLogo
+                  className="w-20 h-20 rounded-md border border-[#E5E0D8] p-1 bg-white shrink-0"
+                />
               )}
-              <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
-                {quote.company?.address && <div>{quote.company.address}</div>}
-                <div className="flex flex-wrap gap-x-3">
-                  {quote.company?.phone && <span>{quote.company.phone}</span>}
-                  {quote.company?.email && <span>{quote.company.email}</span>}
-                  {quote.company?.website && <span>{quote.company.website}</span>}
+              <div>
+                <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]">
+                  {quote.company?.name || "Your Contractor"}
+                </div>
+                {quote.company?.tagline && (
+                  <div className="text-sm text-[#57534E]">{quote.company.tagline}</div>
+                )}
+                <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
+                  {quote.company?.address && <div>{quote.company.address}</div>}
+                  <div className="flex flex-wrap gap-x-3">
+                    {quote.company?.phone && <span>{quote.company.phone}</span>}
+                    {quote.company?.email && <span>{quote.company.email}</span>}
+                    {quote.company?.website && <span>{quote.company.website}</span>}
+                  </div>
                 </div>
               </div>
             </div>
@@ -263,6 +282,15 @@ export default function PublicSignPage() {
             <div className="mt-8">
               <h3 className="font-heading text-xl font-bold border-b border-[#E5E0D8] pb-2">Notes</h3>
               <p className="mt-3 text-sm text-[#1C1917] whitespace-pre-line">{quote.notes}</p>
+            </div>
+          )}
+
+          {quote.payment_schedule && quote.payment_schedule.length > 0 && (
+            <div className="mt-8">
+              <h3 className="font-heading text-xl font-bold border-b border-[#E5E0D8] pb-2">
+                Payment Schedule
+              </h3>
+              <PaymentScheduleSummary schedule={quote.payment_schedule} salesPrice={quote.sales_price} />
             </div>
           )}
         </section>

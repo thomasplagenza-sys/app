@@ -245,6 +245,13 @@ class CompanyIn(BaseModel):
     website: Optional[str] = ""
     tagline: Optional[str] = ""
 
+class PaymentMilestone(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    label: str = Field(min_length=1, max_length=200)
+    percent: float = Field(ge=0, le=100)
+    due_label: Optional[str] = ""
+    order: int = 0
+
 class RegisterCompanyIn(BaseModel):
     company_name: str = Field(min_length=1, max_length=200)
     admin_name: str = Field(min_length=1)
@@ -310,6 +317,13 @@ class QuoteIn(BaseModel):
     notes: Optional[str] = ""
     valid_until: Optional[str] = None  # ISO date string
     contract_template_id: Optional[str] = None
+    payment_schedule: Optional[List[PaymentMilestone]] = None
+
+DEFAULT_PAYMENT_SCHEDULE = [
+    {"id": "ms-deposit",  "label": "Deposit on Signing",          "percent": 30.0, "due_label": "Upon contract signing",   "order": 1},
+    {"id": "ms-progress", "label": "Progress Payment",            "percent": 40.0, "due_label": "At project mid-point",    "order": 2},
+    {"id": "ms-final",    "label": "Final Payment on Completion", "percent": 30.0, "due_label": "Upon substantial completion", "order": 3},
+]
 
 class QuoteOut(BaseModel):
     id: str
@@ -440,6 +454,7 @@ def _company_out(c: dict) -> dict:
         "email": c.get("email", ""),
         "website": c.get("website", ""),
         "tagline": c.get("tagline", ""),
+        "logo_path": c.get("logo_path"),
         "created_at": c.get("created_at", ""),
     }
 
@@ -457,6 +472,50 @@ async def update_my_company(payload: CompanyIn, user: dict = Depends(require_rol
     await db.companies.update_one({"_id": _company_oid(user)}, {"$set": upd})
     c = await db.companies.find_one({"_id": _company_oid(user)})
     return _company_out(c)
+
+@api_router.post("/company/logo")
+async def upload_company_logo(file: UploadFile = File(...), user: dict = Depends(require_role("admin"))):
+    ct = (file.content_type or "").lower()
+    if ct not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(400, "Only JPEG, PNG, or WEBP allowed")
+    data = await file.read()
+    if len(data) > 3 * 1024 * 1024:
+        raise HTTPException(400, "Max 3MB logo")
+    ext = EXT_BY_TYPE[ct]
+    path = f"{APP_NAME}/companies/{user['company_id']}/logo-{uuid.uuid4()}.{ext}"
+    result = put_object(path, data, ct)
+    await db.companies.update_one(
+        {"_id": _company_oid(user)},
+        {"$set": {"logo_path": result["path"], "logo_content_type": ct}},
+    )
+    return {"logo_path": result["path"]}
+
+@api_router.delete("/company/logo")
+async def remove_company_logo(user: dict = Depends(require_role("admin"))):
+    await db.companies.update_one({"_id": _company_oid(user)}, {"$unset": {"logo_path": "", "logo_content_type": ""}})
+    return {"ok": True}
+
+@api_router.get("/company/logo")
+async def get_company_logo(request: Request, auth: Optional[str] = Query(None)):
+    user = await _user_from_token(auth) if auth else await get_current_user(request)
+    if not user.get("company_id"):
+        raise HTTPException(404, "No logo")
+    c = await db.companies.find_one({"_id": ObjectId(user["company_id"])})
+    if not c or not c.get("logo_path"):
+        raise HTTPException(404, "No logo")
+    data, ct = get_object(c["logo_path"])
+    return Response(content=data, media_type=c.get("logo_content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
+
+@api_router.get("/public/quotes/{token}/logo")
+async def public_company_logo(token: str):
+    q = await db.quotes.find_one({"signing_token": token})
+    if not q or not q.get("company_id"):
+        raise HTTPException(404, "Not found")
+    c = await db.companies.find_one({"_id": q["company_id"]})
+    if not c or not c.get("logo_path"):
+        raise HTTPException(404, "No logo")
+    data, ct = get_object(c["logo_path"])
+    return Response(content=data, media_type=c.get("logo_content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
 
 
 # ---------------- Users (admin) ----------------
@@ -675,6 +734,7 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
     _check_discount(user, payload.discount_percent)
     line_items = [li.model_dump() for li in payload.line_items]
     total_retail, sales_price = _compute_totals(line_items, payload.discount_percent)
+    schedule = [m.model_dump() for m in payload.payment_schedule] if payload.payment_schedule else [dict(m) for m in DEFAULT_PAYMENT_SCHEDULE]
     quote_number = await _next_number("quote", "Q")
     now = datetime.now(timezone.utc).isoformat()
     doc = {
@@ -688,6 +748,7 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
         "notes": payload.notes or "",
         "valid_until": payload.valid_until,
         "contract_template_id": payload.contract_template_id,
+        "payment_schedule": schedule,
         "signing_token": secrets.token_urlsafe(24),
         "signature": None,
         "events": [],
@@ -713,6 +774,7 @@ async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get
     _check_discount(user, payload.discount_percent)
     line_items = [li.model_dump() for li in payload.line_items]
     total_retail, sales_price = _compute_totals(line_items, payload.discount_percent)
+    schedule = [m.model_dump() for m in payload.payment_schedule] if payload.payment_schedule else existing.get("payment_schedule") or [dict(m) for m in DEFAULT_PAYMENT_SCHEDULE]
     upd = {
         "customer": payload.customer.model_dump(),
         "line_items": line_items,
@@ -722,6 +784,7 @@ async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get
         "notes": payload.notes or "",
         "valid_until": payload.valid_until,
         "contract_template_id": payload.contract_template_id,
+        "payment_schedule": schedule,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.quotes.update_one({"_id": ObjectId(quote_id)}, {"$set": upd})
@@ -893,6 +956,7 @@ def _quote_out(d):
         "notes": d.get("notes", ""),
         "valid_until": d.get("valid_until"),
         "contract_template_id": d.get("contract_template_id"),
+        "payment_schedule": d.get("payment_schedule") or [],
         "signing_token": d.get("signing_token"),
         "signature": d.get("signature"),
         "events": d.get("events", []),
@@ -917,6 +981,7 @@ def _public_quote_out(d, company: Optional[dict] = None):
         "valid_until": d.get("valid_until"),
         "signing_token": d.get("signing_token"),
         "signature": d.get("signature"),
+        "payment_schedule": d.get("payment_schedule") or [],
         "created_at": d["created_at"],
         "company": {
             "name": (company or {}).get("name", "Your Contractor"),
@@ -925,6 +990,7 @@ def _public_quote_out(d, company: Optional[dict] = None):
             "email": (company or {}).get("email", ""),
             "website": (company or {}).get("website", ""),
             "tagline": (company or {}).get("tagline", ""),
+            "has_logo": bool((company or {}).get("logo_path")),
         },
     }
 
@@ -946,6 +1012,14 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
     cust = quote["customer"]
     company = company or {}
     co_name = (company.get("name") or "Your Contractor").upper()
+    # Logo in header (if available)
+    if company.get("logo_path"):
+        try:
+            logo_bytes, _ = get_object(company["logo_path"])
+            elements.append(RLImage(io.BytesIO(logo_bytes), width=1.4*inch, height=0.7*inch, kind="proportional"))
+            elements.append(Spacer(1, 4))
+        except Exception:
+            pass
     elements.append(Paragraph(f"{co_name} — PROJECT QUOTE", h1))
     co_lines = []
     if company.get("address"): co_lines.append(company["address"])
@@ -1026,6 +1100,38 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
         ("FONTNAME", (0,2), (-1,2), "Helvetica-Bold"),
     ]))
     elements.append(pt)
+
+    # Payment schedule
+    schedule = quote.get("payment_schedule") or []
+    if schedule:
+        elements.append(Spacer(1, 14))
+        elements.append(Paragraph("Payment Schedule", h2))
+        sched_rows = [["#", "Milestone", "Due", "%", "Amount"]]
+        sp = float(quote.get("sales_price") or 0)
+        total_pct = 0.0
+        for i, m in enumerate(sorted(schedule, key=lambda x: x.get("order", i)), 1):
+            pct = float(m.get("percent") or 0)
+            amt = round(sp * pct / 100.0, 2)
+            total_pct += pct
+            sched_rows.append([str(i), m.get("label", ""), m.get("due_label", "") or "—", f"{pct:.1f}%", f"${amt:,.2f}"])
+        sched_rows.append(["", "Total", "", f"{total_pct:.1f}%", f"${round(sp * total_pct / 100.0, 2):,.2f}"])
+        st_tbl = Table(sched_rows, colWidths=[0.35*inch, 2.6*inch, 2.4*inch, 0.7*inch, 1.0*inch], repeatRows=1)
+        st_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), primary),
+            ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
+            ("FONTSIZE", (0,0), (-1,-1), 10),
+            ("GRID", (0,0), (-1,-2), 0.4, colors.HexColor("#E5E0D8")),
+            ("ALIGN", (3,1), (-1,-1), "RIGHT"),
+            ("BACKGROUND", (0,-1), (-1,-1), colors.HexColor("#F3F0EA")),
+            ("FONTNAME", (0,-1), (-1,-1), "Helvetica-Bold"),
+            ("LINEABOVE", (0,-1), (-1,-1), 0.6, primary),
+            ("LEFTPADDING", (0,0), (-1,-1), 6),
+            ("RIGHTPADDING", (0,0), (-1,-1), 6),
+            ("TOPPADDING", (0,0), (-1,-1), 6),
+            ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+        ]))
+        elements.append(st_tbl)
 
     if quote.get("notes"):
         elements.append(Spacer(1, 14))
@@ -1271,6 +1377,11 @@ async def on_startup():
             "at": q.get("created_at", datetime.now(timezone.utc).isoformat()),
         }]
         await db.quotes.update_one({"_id": q["_id"]}, {"$set": {"events": initial}})
+    # Backfill payment_schedule on existing quotes with the default 30/40/30 schedule
+    default_schedule_doc = [dict(m) for m in DEFAULT_PAYMENT_SCHEDULE]
+    result = await db.quotes.update_many({"payment_schedule": {"$exists": False}}, {"$set": {"payment_schedule": default_schedule_doc}})
+    if result.modified_count:
+        logger.info(f"Backfilled payment_schedule on {result.modified_count} quotes")
     # Reload Resend key in case it changed
     resend.api_key = os.environ.get("RESEND_API_KEY") or ""
     # Seed admin

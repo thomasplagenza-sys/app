@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import api, { formatApiErrorDetail } from "../lib/api";
-import { Building2, Save } from "lucide-react";
+import { Building2, Save, Upload, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { CompanyLogo } from "../components/CompanyLogo";
 
 const emptyForm = {
   name: "",
@@ -14,8 +15,12 @@ const emptyForm = {
 
 export default function CompanySettingsPage() {
   const [form, setForm] = useState(emptyForm);
+  const [hasLogo, setHasLogo] = useState(false);
+  const [logoVersion, setLogoVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const logoRef = useRef(null);
 
   const load = async () => {
     setLoading(true);
@@ -29,6 +34,7 @@ export default function CompanySettingsPage() {
         website: r.data.website || "",
         tagline: r.data.tagline || "",
       });
+      setHasLogo(!!r.data.logo_path);
     } finally {
       setLoading(false);
     }
@@ -50,6 +56,47 @@ export default function CompanySettingsPage() {
     }
   };
 
+  const uploadLogo = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      toast.error("Logo must be JPG, PNG, or WEBP");
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      toast.error("Logo must be 3MB or smaller");
+      return;
+    }
+    setUploadingLogo(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      await api.post("/company/logo", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      setHasLogo(true);
+      setLogoVersion((v) => v + 1);
+      toast.success("Logo uploaded");
+    } catch (err) {
+      toast.error(formatApiErrorDetail(err.response?.data?.detail) || "Upload failed");
+    } finally {
+      setUploadingLogo(false);
+      if (logoRef.current) logoRef.current.value = "";
+    }
+  };
+
+  const removeLogo = async () => {
+    if (!confirm("Remove company logo?")) return;
+    try {
+      await api.delete("/company/logo");
+      setHasLogo(false);
+      setLogoVersion((v) => v + 1);
+      toast.success("Logo removed");
+    } catch (e) {
+      toast.error("Failed");
+    }
+  };
+
   if (loading) return <div className="text-center py-20 text-[#57534E]">Loading…</div>;
 
   return (
@@ -62,6 +109,52 @@ export default function CompanySettingsPage() {
         <p className="text-[#57534E] mt-1">
           This information appears on every quote sheet, PDF, signing page, and email sent to your customers.
         </p>
+      </div>
+
+      <div className="bg-white border border-[#E5E0D8] rounded-md p-6 lg:p-8 max-w-3xl">
+        <div className="flex items-center gap-3 mb-6">
+          <div className="w-12 h-12 rounded-md bg-[#2B4C3B] text-white flex items-center justify-center">
+            <Upload size={20} />
+          </div>
+          <div>
+            <div className="font-heading text-xl font-bold">Logo</div>
+            <p className="text-xs text-[#57534E]">Appears on every quote, PDF, signing page, and email. JPG/PNG/WEBP, ≤ 3MB.</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-6 flex-wrap">
+          <div key={logoVersion} className="w-32 h-32 border border-[#E5E0D8] rounded-md bg-[#F9F8F6] flex items-center justify-center overflow-hidden">
+            <CompanyLogo hasLogo={hasLogo} className="max-w-full max-h-full" iconSize={32} />
+          </div>
+          <div className="flex flex-col gap-2">
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              ref={logoRef}
+              onChange={uploadLogo}
+              data-testid="company-logo-input"
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => logoRef.current?.click()}
+              disabled={uploadingLogo}
+              data-testid="company-logo-upload-btn"
+              className="inline-flex items-center gap-2 bg-[#2B4C3B] hover:bg-[#1F382B] text-white px-4 py-2 rounded-md font-medium disabled:opacity-60"
+            >
+              <Upload size={16} /> {uploadingLogo ? "Uploading…" : hasLogo ? "Replace Logo" : "Upload Logo"}
+            </button>
+            {hasLogo && (
+              <button
+                type="button"
+                onClick={removeLogo}
+                data-testid="company-logo-remove-btn"
+                className="inline-flex items-center gap-2 bg-white border border-[#E5E0D8] hover:bg-[#FDECEC] text-[#991B1B] px-4 py-2 rounded-md font-medium"
+              >
+                <Trash2 size={16} /> Remove Logo
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       <form

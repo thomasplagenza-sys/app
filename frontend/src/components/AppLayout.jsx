@@ -14,6 +14,9 @@ import {
   Info,
   Building2,
 } from "lucide-react";
+import { useEffect, useState } from "react";
+import api from "../lib/api";
+import { CompanyLogo } from "./CompanyLogo";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
   <NavLink
@@ -31,6 +34,13 @@ export default function AppLayout({ children }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const isAdmin = hasRole(user, "admin");
+  const [hasLogo, setHasLogo] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    api.get("/company").then((r) => { if (mounted) setHasLogo(!!r.data?.logo_path); }).catch(() => {});
+    return () => { mounted = false; };
+  }, [user?.company_id]);
 
   const initials = (user?.name || user?.email || "?")
     .split(/\s+/)
@@ -45,9 +55,13 @@ export default function AppLayout({ children }) {
       <aside className="w-64 shrink-0 border-r border-[#E5E0D8] bg-white flex flex-col">
         <div className="px-5 py-6 border-b border-[#E5E0D8]">
           <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-md bg-[#2B4C3B] flex items-center justify-center text-white shrink-0">
-              <Hammer size={18} />
-            </div>
+            {hasLogo ? (
+              <CompanyLogo hasLogo className="w-9 h-9 rounded-md border border-[#E5E0D8] bg-white shrink-0 p-0.5" />
+            ) : (
+              <div className="w-9 h-9 rounded-md bg-[#2B4C3B] flex items-center justify-center text-white shrink-0">
+                <Hammer size={18} />
+              </div>
+            )}
             <div className="min-w-0 flex-1">
               <div className="font-heading font-bold text-[#1C1917] leading-none truncate" data-testid="sidebar-company-name" title={user?.company_name || "Remodel Pro"}>
                 {user?.company_name || "Remodel Pro"}

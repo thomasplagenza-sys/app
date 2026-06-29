@@ -7,6 +7,7 @@ import { StatusBadge } from "./DashboardPage";
 import ProductImage from "../components/ProductImage";
 import SignaturePad from "../components/SignaturePad";
 import QuoteTimeline from "../components/QuoteTimeline";
+import { CompanyLogo } from "../components/CompanyLogo";
 
 const unitLabel = { each: "ea", sq_ft: "sq ft", linear_ft: "lin ft", hour: "hr" };
 const fmt = (n) =>
@@ -215,17 +216,25 @@ export default function QuoteDetailPage() {
       {/* Quote sheet (customer view) */}
       <div className="bg-white border border-[#E5E0D8] rounded-md p-8 lg:p-10">
         <div className="flex items-start justify-between flex-wrap gap-6">
-          <div>
-            <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]" data-testid="quote-company-name">
-              {company?.name || "Your Contractor"}
-            </div>
-            {company?.tagline && <div className="text-sm text-[#57534E]">{company.tagline}</div>}
-            <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
-              {company?.address && <div>{company.address}</div>}
-              <div className="flex flex-wrap gap-x-3">
-                {company?.phone && <span>{company.phone}</span>}
-                {company?.email && <span>{company.email}</span>}
-                {company?.website && <span>{company.website}</span>}
+          <div className="flex items-start gap-4">
+            {company?.logo_path && (
+              <CompanyLogo
+                hasLogo
+                className="w-20 h-20 rounded-md border border-[#E5E0D8] p-1 bg-white shrink-0"
+              />
+            )}
+            <div>
+              <div className="font-heading text-2xl font-extrabold text-[#2B4C3B]" data-testid="quote-company-name">
+                {company?.name || "Your Contractor"}
+              </div>
+              {company?.tagline && <div className="text-sm text-[#57534E]">{company.tagline}</div>}
+              <div className="text-xs text-[#57534E] mt-2 leading-relaxed">
+                {company?.address && <div>{company.address}</div>}
+                <div className="flex flex-wrap gap-x-3">
+                  {company?.phone && <span>{company.phone}</span>}
+                  {company?.email && <span>{company.email}</span>}
+                  {company?.website && <span>{company.website}</span>}
+                </div>
               </div>
             </div>
           </div>
@@ -362,6 +371,15 @@ export default function QuoteDetailPage() {
           </div>
         )}
 
+        {q.payment_schedule && q.payment_schedule.length > 0 && (
+          <div className="mt-8">
+            <h3 className="font-heading text-xl font-bold border-b border-[#E5E0D8] pb-2">
+              Payment Schedule
+            </h3>
+            <PaymentScheduleSummary schedule={q.payment_schedule} salesPrice={q.sales_price} />
+          </div>
+        )}
+
         <div className="mt-12 grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
           <div>
             {q.signature ? (
@@ -452,6 +470,46 @@ export default function QuoteDetailPage() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+export function PaymentScheduleSummary({ schedule, salesPrice }) {
+  const sorted = [...(schedule || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+  const totalPct = sorted.reduce((s, m) => s + (parseFloat(m.percent) || 0), 0);
+  const dollars = (pct) => ((parseFloat(pct) || 0) / 100) * (salesPrice || 0);
+  const fmtAmt = (n) =>
+    (n || 0).toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2 });
+  return (
+    <div className="mt-3" data-testid="payment-schedule-summary">
+      <table className="w-full text-sm tabular">
+        <thead>
+          <tr className="text-left text-[#57534E]">
+            <th className="py-2 pr-2 w-8">#</th>
+            <th className="py-2 pr-2">Milestone</th>
+            <th className="py-2 pr-2">Due</th>
+            <th className="py-2 pr-2 text-right">%</th>
+            <th className="py-2 pr-2 text-right">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((m, i) => (
+            <tr key={m.id || i} className="border-t border-[#E5E0D8]">
+              <td className="py-2 pr-2 text-[#57534E]">{i + 1}</td>
+              <td className="py-2 pr-2 font-medium">{m.label}</td>
+              <td className="py-2 pr-2 text-[#57534E]">{m.due_label || "—"}</td>
+              <td className="py-2 pr-2 text-right">{(parseFloat(m.percent) || 0).toFixed(2)}%</td>
+              <td className="py-2 pr-2 text-right font-semibold">{fmtAmt(dollars(m.percent))}</td>
+            </tr>
+          ))}
+          <tr className="border-t-2 border-[#2B4C3B] bg-[#F3F0EA]">
+            <td colSpan={2} className="py-2 pr-2 font-bold">Total</td>
+            <td className="py-2 pr-2"></td>
+            <td className="py-2 pr-2 text-right font-bold">{totalPct.toFixed(2)}%</td>
+            <td className="py-2 pr-2 text-right font-bold">{fmtAmt(dollars(totalPct))}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   );
 }

@@ -5,6 +5,13 @@ import { useAuth } from "../lib/auth";
 import { Plus, Trash2, Save, Eye, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import ProductImage from "../components/ProductImage";
+import PaymentScheduleEditor from "../components/PaymentScheduleEditor";
+
+const DEFAULT_SCHEDULE = [
+  { id: "ms-deposit", label: "Deposit on Signing", percent: 30, due_label: "Upon contract signing", order: 1 },
+  { id: "ms-progress", label: "Progress Payment", percent: 40, due_label: "At project mid-point", order: 2 },
+  { id: "ms-final", label: "Final Payment on Completion", percent: 30, due_label: "Upon substantial completion", order: 3 },
+];
 
 const unitLabel = { each: "ea", sq_ft: "sq ft", linear_ft: "lin ft", hour: "hr" };
 
@@ -30,6 +37,7 @@ export default function QuoteBuilderPage() {
   const [notes, setNotes] = useState("");
   const [validUntil, setValidUntil] = useState("");
   const [contractTemplateId, setContractTemplateId] = useState("");
+  const [paymentSchedule, setPaymentSchedule] = useState(DEFAULT_SCHEDULE);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -52,6 +60,9 @@ export default function QuoteBuilderPage() {
         setNotes(r.data.notes || "");
         setValidUntil(r.data.valid_until || "");
         setContractTemplateId(r.data.contract_template_id || "");
+        if (r.data.payment_schedule && r.data.payment_schedule.length) {
+          setPaymentSchedule(r.data.payment_schedule);
+        }
       }
     })();
   }, [id, editing]);
@@ -121,6 +132,7 @@ export default function QuoteBuilderPage() {
         notes,
         valid_until: validUntil || null,
         contract_template_id: contractTemplateId || null,
+        payment_schedule: paymentSchedule,
       };
       const r = editing ? await api.patch(`/quotes/${id}`, body) : await api.post("/quotes", body);
       toast.success(editing ? "Quote updated" : "Quote created");
@@ -283,6 +295,15 @@ export default function QuoteBuilderPage() {
                 </div>
               )}
             </div>
+          </section>
+
+          <section className="bg-white border border-[#E5E0D8] rounded-md p-6">
+            <h2 className="font-heading text-xl font-bold mb-4">Payment Schedule</h2>
+            <PaymentScheduleEditor
+              value={paymentSchedule}
+              onChange={setPaymentSchedule}
+              salesPrice={salesPrice}
+            />
           </section>
         </div>
 
