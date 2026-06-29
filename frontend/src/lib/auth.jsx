@@ -34,9 +34,9 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const registerCompany = async (company_name, admin_name, admin_email, admin_password) => {
+  const registerCompany = async (company_name, admin_name, admin_email, admin_password, invite_token) => {
     try {
-      const { data } = await api.post("/auth/register-company", { company_name, admin_name, admin_email, admin_password });
+      const { data } = await api.post("/auth/register-company", { company_name, admin_name, admin_email, admin_password, invite_token });
       if (data.access_token) localStorage.setItem("access_token", data.access_token);
       setUser({ id: data.id, email: data.email, name: data.name, role: data.role, company_id: data.company_id, company_name: data.company_name });
       await refresh();

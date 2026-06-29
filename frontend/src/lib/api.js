@@ -16,6 +16,20 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+// Surface 402 (subscription) errors via a window event so the app can show a banner/redirect.
+api.interceptors.response.use(
+  (resp) => resp,
+  (error) => {
+    if (error?.response?.status === 402) {
+      const detail = error.response.data?.detail;
+      const code = (detail && typeof detail === "object" && detail.code) || "subscription_blocked";
+      const message = (detail && typeof detail === "object" && detail.message) || (typeof detail === "string" ? detail : "Subscription blocked");
+      window.dispatchEvent(new CustomEvent("subscription-blocked", { detail: { code, message } }));
+    }
+    return Promise.reject(error);
+  }
+);
+
 export function formatApiErrorDetail(detail) {
   if (detail == null) return "Something went wrong. Please try again.";
   if (typeof detail === "string") return detail;

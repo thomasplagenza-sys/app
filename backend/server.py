@@ -213,14 +213,50 @@ async def get_current_user(request: Request) -> dict:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 def _company_oid(user: dict) -> ObjectId:
+    if user.get("role") == "superadmin":
+        raise HTTPException(status_code=400, detail="Platform owners are not bound to a company; use a company admin account.")
     if not user.get("company_id"):
         raise HTTPException(status_code=400, detail="User has no company assigned")
     return ObjectId(user["company_id"])
+
+async def _ensure_active_company(user: dict):
+    """Block API access for users whose company is suspended or whose subscription has expired."""
+    if user.get("role") == "superadmin":
+        return  # platform owners are always allowed
+    if not user.get("company_id"):
+        return
+    c = await db.companies.find_one({"_id": ObjectId(user["company_id"])}, {"status": 1, "subscription_expires_at": 1, "suspended_reason": 1})
+    if not c:
+        return
+    if c.get("status") == "suspended":
+        raise HTTPException(status_code=402, detail={"code": "company_suspended", "message": c.get("suspended_reason") or "This workspace is suspended. Contact your platform administrator."})
+    exp = c.get("subscription_expires_at")
+    if exp:
+        try:
+            if datetime.fromisoformat(exp).replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+                raise HTTPException(status_code=402, detail={"code": "subscription_expired", "message": f"Subscription expired on {exp[:10]}. Contact your platform administrator."})
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+async def get_active_user(user: dict = Depends(get_current_user)) -> dict:
+    """Like get_current_user but also enforces an active subscription."""
+    await _ensure_active_company(user)
+    return user
 
 def require_role(*roles):
     async def dep(user: dict = Depends(get_current_user)):
         if user["role"] not in roles:
             raise HTTPException(status_code=403, detail="Forbidden")
+        await _ensure_active_company(user)
+        return user
+    return dep
+
+def require_superadmin():
+    async def dep(user: dict = Depends(get_current_user)):
+        if user.get("role") != "superadmin":
+            raise HTTPException(status_code=403, detail="Platform owner access only")
         return user
     return dep
 
@@ -232,10 +268,12 @@ def set_auth_cookies(response: Response, access: str, refresh: str):
     response.set_cookie("refresh_token", refresh, httponly=True, secure=True, samesite="none", max_age=604800, path="/")
 
 # ---------------- Models ----------------
-Role = Literal["admin", "manager", "sales_rep"]
+Role = Literal["admin", "manager", "sales_rep", "superadmin"]
 UnitType = Literal["each", "sq_ft", "linear_ft", "hour"]
 QuoteStatus = Literal["draft", "sent", "accepted", "rejected", "invoiced"]
 InvoiceStatus = Literal["unpaid", "partial", "paid"]
+CompanyStatus = Literal["active", "suspended"]
+SubscriptionTier = Literal["trial", "starter", "pro", "enterprise"]
 
 class CompanyIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
@@ -253,10 +291,23 @@ class PaymentMilestone(BaseModel):
     order: int = 0
 
 class RegisterCompanyIn(BaseModel):
+    invite_token: str = Field(min_length=10)
     company_name: str = Field(min_length=1, max_length=200)
     admin_name: str = Field(min_length=1)
     admin_email: EmailStr
     admin_password: str = Field(min_length=6)
+
+class PlatformCompanyUpdate(BaseModel):
+    status: Optional[CompanyStatus] = None
+    subscription_tier: Optional[SubscriptionTier] = None
+    subscription_expires_at: Optional[str] = None  # ISO datetime; "" clears
+    suspended_reason: Optional[str] = None
+
+class InvitationIn(BaseModel):
+    email: EmailStr
+    company_name_hint: Optional[str] = ""
+    subscription_tier: SubscriptionTier = "trial"
+    subscription_days: int = Field(default=14, ge=1, le=3650)
 
 class RegisterIn(BaseModel):
     email: EmailStr
@@ -375,12 +426,29 @@ logger = logging.getLogger(__name__)
 # ---------------- Auth routes ----------------
 @api_router.post("/auth/register-company")
 async def register_company(payload: RegisterCompanyIn, response: Response):
-    """Self-service signup: creates a new Company and the first admin user."""
+    """Invitation-gated signup: requires a valid invite_token issued by a platform owner."""
+    invite = await db.company_invitations.find_one({"token": payload.invite_token})
+    if not invite or invite.get("is_revoked"):
+        raise HTTPException(status_code=400, detail="Invitation is invalid or revoked.")
+    if invite.get("used_at"):
+        raise HTTPException(status_code=400, detail="This invitation has already been used.")
+    if invite.get("email", "").lower() != payload.admin_email.lower():
+        raise HTTPException(status_code=400, detail="Email does not match the invitation.")
     email = payload.admin_email.lower()
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="Email already registered")
-    now = datetime.now(timezone.utc).isoformat()
-    company_doc = {"name": payload.company_name.strip(), "address": "", "phone": "", "email": email, "website": "", "tagline": "", "created_at": now}
+    now = datetime.now(timezone.utc)
+    days = int(invite.get("subscription_days", 14))
+    expires_at = (now + timedelta(days=days)).isoformat()
+    company_doc = {
+        "name": payload.company_name.strip(),
+        "address": "", "phone": "", "email": email, "website": "", "tagline": "",
+        "status": "active",
+        "subscription_tier": invite.get("subscription_tier", "trial"),
+        "subscription_expires_at": expires_at,
+        "created_via_invitation_id": invite["_id"],
+        "created_at": now.isoformat(),
+    }
     cresult = await db.companies.insert_one(company_doc)
     company_id = cresult.inserted_id
     user_doc = {
@@ -389,10 +457,14 @@ async def register_company(payload: RegisterCompanyIn, response: Response):
         "name": payload.admin_name,
         "role": "admin",
         "company_id": company_id,
-        "created_at": now,
+        "created_at": now.isoformat(),
     }
     uresult = await db.users.insert_one(user_doc)
     uid = str(uresult.inserted_id)
+    await db.company_invitations.update_one(
+        {"_id": invite["_id"]},
+        {"$set": {"used_at": now.isoformat(), "used_by_user_id": uid, "company_id": company_id}},
+    )
     access = create_access_token(uid, email, "admin", str(company_id))
     refresh = create_refresh_token(uid)
     set_auth_cookies(response, access, refresh)
@@ -400,6 +472,22 @@ async def register_company(payload: RegisterCompanyIn, response: Response):
         "id": uid, "email": email, "name": payload.admin_name, "role": "admin",
         "company_id": str(company_id), "company_name": payload.company_name,
         "access_token": access,
+    }
+
+@api_router.get("/public/invitations/{token}")
+async def public_get_invitation(token: str):
+    """Validate an invitation token (used by the accept-invite page before showing the form)."""
+    invite = await db.company_invitations.find_one({"token": token})
+    if not invite or invite.get("is_revoked"):
+        raise HTTPException(404, "Invitation not found or revoked")
+    if invite.get("used_at"):
+        raise HTTPException(400, "Invitation already used")
+    return {
+        "email": invite.get("email"),
+        "company_name_hint": invite.get("company_name_hint", ""),
+        "subscription_tier": invite.get("subscription_tier", "trial"),
+        "subscription_days": invite.get("subscription_days", 14),
+        "expires_at": invite.get("expires_at"),
     }
 
 @api_router.post("/auth/register")
@@ -517,6 +605,190 @@ async def public_company_logo(token: str):
     data, ct = get_object(c["logo_path"])
     return Response(content=data, media_type=c.get("logo_content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
 
+# ---------------- Platform (superadmin) ----------------
+def _platform_company_out(c: dict, users_count: int = 0, quotes_count: int = 0) -> dict:
+    return {
+        "id": str(c["_id"]),
+        "name": c.get("name", ""),
+        "email": c.get("email", ""),
+        "status": c.get("status", "active"),
+        "subscription_tier": c.get("subscription_tier", "trial"),
+        "subscription_expires_at": c.get("subscription_expires_at"),
+        "suspended_reason": c.get("suspended_reason"),
+        "users_count": users_count,
+        "quotes_count": quotes_count,
+        "created_at": c.get("created_at", ""),
+    }
+
+def _invitation_out(inv: dict, app_url: Optional[str] = None) -> dict:
+    return {
+        "id": str(inv["_id"]),
+        "email": inv.get("email"),
+        "company_name_hint": inv.get("company_name_hint", ""),
+        "subscription_tier": inv.get("subscription_tier", "trial"),
+        "subscription_days": inv.get("subscription_days", 14),
+        "is_revoked": bool(inv.get("is_revoked")),
+        "used_at": inv.get("used_at"),
+        "created_at": inv.get("created_at"),
+        "token": inv.get("token"),
+        "accept_url": f"{app_url.rstrip('/')}/accept-invite/{inv['token']}" if app_url else None,
+    }
+
+@api_router.get("/platform/stats")
+async def platform_stats(_: dict = Depends(require_superadmin())):
+    total = await db.companies.count_documents({})
+    active = await db.companies.count_documents({"status": "active"})
+    suspended = await db.companies.count_documents({"status": "suspended"})
+    pending_inv = await db.company_invitations.count_documents({"used_at": None, "is_revoked": {"$ne": True}})
+    total_quotes = await db.quotes.count_documents({})
+    return {
+        "total_companies": total,
+        "active_companies": active,
+        "suspended_companies": suspended,
+        "pending_invitations": pending_inv,
+        "total_quotes": total_quotes,
+    }
+
+@api_router.get("/platform/companies")
+async def list_all_companies(_: dict = Depends(require_superadmin())):
+    out = []
+    async for c in db.companies.find({}).sort("created_at", -1):
+        uc = await db.users.count_documents({"company_id": c["_id"]})
+        qc = await db.quotes.count_documents({"company_id": c["_id"]})
+        out.append(_platform_company_out(c, uc, qc))
+    return out
+
+@api_router.patch("/platform/companies/{company_id}")
+async def update_company_subscription(company_id: str, payload: PlatformCompanyUpdate, _: dict = Depends(require_superadmin())):
+    upd = {}
+    if payload.status is not None:
+        upd["status"] = payload.status
+        if payload.status == "suspended":
+            upd["suspended_at"] = datetime.now(timezone.utc).isoformat()
+        else:
+            upd["suspended_at"] = None
+            upd["suspended_reason"] = None
+    if payload.subscription_tier is not None:
+        upd["subscription_tier"] = payload.subscription_tier
+    if payload.subscription_expires_at is not None:
+        upd["subscription_expires_at"] = payload.subscription_expires_at or None
+    if payload.suspended_reason is not None:
+        upd["suspended_reason"] = payload.suspended_reason
+    if not upd:
+        raise HTTPException(400, "Nothing to update")
+    result = await db.companies.update_one({"_id": ObjectId(company_id)}, {"$set": upd})
+    if result.matched_count == 0:
+        raise HTTPException(404, "Company not found")
+    c = await db.companies.find_one({"_id": ObjectId(company_id)})
+    return _platform_company_out(c)
+
+@api_router.delete("/platform/companies/{company_id}")
+async def delete_company(company_id: str, _: dict = Depends(require_superadmin())):
+    oid = ObjectId(company_id)
+    if not await db.companies.find_one({"_id": oid}):
+        raise HTTPException(404, "Company not found")
+    # Cascade — wipe everything owned by this company
+    for coll in ("users", "products", "quotes", "invoices", "contract_templates"):
+        await db[coll].delete_many({"company_id": oid})
+    await db.companies.delete_one({"_id": oid})
+    return {"ok": True}
+
+@api_router.get("/platform/invitations")
+async def list_invitations(request: Request, _: dict = Depends(require_superadmin())):
+    docs = await db.company_invitations.find({}).sort("created_at", -1).to_list(500)
+    origin = request.headers.get("origin") or request.headers.get("referer") or ""
+    if origin:
+        origin = origin.rstrip("/")
+        # strip any path off origin (e.g. https://app.com/platform → https://app.com)
+        try:
+            from urllib.parse import urlparse
+            p = urlparse(origin)
+            origin = f"{p.scheme}://{p.netloc}"
+        except Exception:
+            pass
+    return [_invitation_out(d, origin) for d in docs]
+
+class CreateInvitationIn(InvitationIn):
+    app_url: Optional[str] = None  # frontend origin; used to build the accept link in the email
+
+@api_router.post("/platform/invitations")
+async def create_invitation(payload: CreateInvitationIn, request: Request, user: dict = Depends(require_superadmin())):
+    email = payload.email.lower()
+    # Reject if there's already an active pending invitation for this email
+    existing = await db.company_invitations.find_one({"email": email, "used_at": None, "is_revoked": {"$ne": True}})
+    if existing:
+        raise HTTPException(400, "There's already a pending invitation for this email. Revoke it first.")
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "A user with this email already exists.")
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    inv_doc = {
+        "email": email,
+        "company_name_hint": payload.company_name_hint or "",
+        "subscription_tier": payload.subscription_tier,
+        "subscription_days": int(payload.subscription_days),
+        "token": token,
+        "is_revoked": False,
+        "used_at": None,
+        "created_by": user["id"],
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+    }
+    r = await db.company_invitations.insert_one(inv_doc)
+    inv_doc["_id"] = r.inserted_id
+    app_url = (payload.app_url or "").rstrip("/")
+    accept_url = f"{app_url}/accept-invite/{token}" if app_url else None
+    email_result = {"ok": False, "error": "Email not attempted"}
+    if app_url:
+        try:
+            email_result = await _send_invitation_email(email, accept_url, payload.company_name_hint, payload.subscription_tier, payload.subscription_days)
+        except Exception as e:
+            email_result = {"ok": False, "error": str(e)}
+    return {**_invitation_out(inv_doc, app_url or None), "email_result": email_result}
+
+@api_router.post("/platform/invitations/{inv_id}/revoke")
+async def revoke_invitation(inv_id: str, _: dict = Depends(require_superadmin())):
+    await db.company_invitations.update_one({"_id": ObjectId(inv_id)}, {"$set": {"is_revoked": True}})
+    return {"ok": True}
+
+@api_router.delete("/platform/invitations/{inv_id}")
+async def delete_invitation(inv_id: str, _: dict = Depends(require_superadmin())):
+    await db.company_invitations.delete_one({"_id": ObjectId(inv_id)})
+    return {"ok": True}
+
+async def _send_invitation_email(recipient: str, accept_url: str, hint: str, tier: str, days: int) -> dict:
+    if not resend.api_key:
+        return {"ok": False, "error": "RESEND_API_KEY not configured"}
+    html = f"""<!doctype html><html><body style="margin:0;padding:0;background:#F9F8F6;font-family:Helvetica,Arial,sans-serif;color:#1C1917;">
+<table width="100%" cellpadding="0" cellspacing="0" border="0" style="padding:32px 0;"><tr><td align="center">
+<table width="560" cellpadding="0" cellspacing="0" border="0" style="background:#FFFFFF;border:1px solid #E5E0D8;border-radius:6px;overflow:hidden;">
+<tr><td style="background:#2B4C3B;color:#FFFFFF;padding:24px 28px;">
+<div style="font-size:22px;font-weight:800;">You're invited to Remodel Pro</div>
+<div style="font-size:13px;opacity:0.85;margin-top:2px;">Set up your remodeling company's quoting workspace</div>
+</td></tr>
+<tr><td style="padding:28px;">
+<p style="font-size:15px;line-height:1.5;margin:0 0 14px;">Hi {hint or 'there'},</p>
+<p style="font-size:15px;line-height:1.5;margin:0 0 14px;">You've been invited to set up your remodeling company's private workspace on <strong>Remodel Pro</strong>. Click the button below to create your account and start building branded quotes that customers can sign online.</p>
+<table cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;width:100%;"><tr><td style="background:#F3F0EA;border:1px solid #E5E0D8;border-radius:6px;padding:16px;">
+<div style="font-size:11px;letter-spacing:0.15em;text-transform:uppercase;color:#57534E;font-weight:700;">Your subscription</div>
+<div style="font-size:15px;font-weight:700;margin-top:4px;text-transform:capitalize;">{tier} &nbsp;·&nbsp; {days}-day window</div>
+</td></tr></table>
+<table cellpadding="0" cellspacing="0" border="0" align="center"><tr><td style="border-radius:6px;background:#2B4C3B;">
+<a href="{accept_url}" style="display:inline-block;padding:14px 28px;color:#FFFFFF;font-size:15px;font-weight:700;text-decoration:none;">Create my workspace →</a>
+</td></tr></table>
+<p style="font-size:13px;color:#57534E;line-height:1.5;margin:18px 0 0;">Or copy this link:<br/><a href="{accept_url}" style="color:#2B4C3B;word-break:break-all;">{accept_url}</a></p>
+</td></tr></table></td></tr></table></body></html>"""
+    try:
+        result = await asyncio.to_thread(resend.Emails.send, {
+            "from": SENDER_EMAIL,
+            "to": [recipient],
+            "subject": "You're invited to Remodel Pro",
+            "html": html,
+        })
+        return {"ok": True, "email_id": result.get("id") if isinstance(result, dict) else None}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
 
 # ---------------- Users (admin) ----------------
 @api_router.get("/users")
@@ -559,7 +831,7 @@ async def delete_user(user_id: str, current: dict = Depends(require_role("admin"
 
 # ---------------- Products ----------------
 @api_router.get("/products")
-async def list_products(category: Optional[str] = None, active_only: bool = True, user: dict = Depends(get_current_user)):
+async def list_products(category: Optional[str] = None, active_only: bool = True, user: dict = Depends(get_active_user)):
     q = {"company_id": _company_oid(user)}
     if active_only:
         q["active"] = True
@@ -569,7 +841,7 @@ async def list_products(category: Optional[str] = None, active_only: bool = True
     return [_product_out(d) for d in docs]
 
 @api_router.get("/products/categories")
-async def list_categories(user: dict = Depends(get_current_user)):
+async def list_categories(user: dict = Depends(get_active_user)):
     cats = await db.products.distinct("category", {"company_id": _company_oid(user)})
     return sorted([c for c in cats if c])
 
@@ -658,7 +930,7 @@ async def get_product_image(product_id: str, request: Request, auth: Optional[st
 
 # ---------------- Contract templates ----------------
 @api_router.get("/contract-templates")
-async def list_templates(user: dict = Depends(get_current_user)):
+async def list_templates(user: dict = Depends(get_active_user)):
     docs = await db.contract_templates.find({"company_id": _company_oid(user), "is_deleted": {"$ne": True}}).to_list(200)
     return [{"id": str(d["_id"]), "name": d["name"], "storage_path": d["storage_path"], "size": d.get("size", 0), "created_at": d.get("created_at", "")} for d in docs]
 
@@ -700,7 +972,7 @@ def _check_discount(user, discount_percent):
         raise HTTPException(403, f"Your role allows max {cap}% discount")
 
 @api_router.get("/quotes")
-async def list_quotes(status: Optional[str] = None, user: dict = Depends(get_current_user)):
+async def list_quotes(status: Optional[str] = None, user: dict = Depends(get_active_user)):
     q = {"company_id": _company_oid(user)}
     if user["role"] == "sales_rep":
         q["created_by"] = user["id"]
@@ -710,7 +982,7 @@ async def list_quotes(status: Optional[str] = None, user: dict = Depends(get_cur
     return [_quote_out(d) for d in docs]
 
 @api_router.get("/quotes/stats")
-async def quote_stats(user: dict = Depends(get_current_user)):
+async def quote_stats(user: dict = Depends(get_active_user)):
     q = {"company_id": _company_oid(user)}
     if user["role"] == "sales_rep":
         q["created_by"] = user["id"]
@@ -721,7 +993,7 @@ async def quote_stats(user: dict = Depends(get_current_user)):
     return out
 
 @api_router.get("/quotes/{quote_id}")
-async def get_quote(quote_id: str, user: dict = Depends(get_current_user)):
+async def get_quote(quote_id: str, user: dict = Depends(get_active_user)):
     doc = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not doc:
         raise HTTPException(404, "Not found")
@@ -730,7 +1002,7 @@ async def get_quote(quote_id: str, user: dict = Depends(get_current_user)):
     return _quote_out(doc)
 
 @api_router.post("/quotes")
-async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user)):
+async def create_quote(payload: QuoteIn, user: dict = Depends(get_active_user)):
     _check_discount(user, payload.discount_percent)
     line_items = [li.model_dump() for li in payload.line_items]
     total_retail, sales_price = _compute_totals(line_items, payload.discount_percent)
@@ -765,7 +1037,7 @@ async def create_quote(payload: QuoteIn, user: dict = Depends(get_current_user))
     return _quote_out(doc)
 
 @api_router.patch("/quotes/{quote_id}")
-async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get_current_user)):
+async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get_active_user)):
     existing = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Not found")
@@ -792,7 +1064,7 @@ async def update_quote(quote_id: str, payload: QuoteIn, user: dict = Depends(get
     return _quote_out(doc)
 
 @api_router.post("/quotes/{quote_id}/status")
-async def set_status(quote_id: str, payload: StatusUpdate, user: dict = Depends(get_current_user)):
+async def set_status(quote_id: str, payload: StatusUpdate, user: dict = Depends(get_active_user)):
     existing = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Not found")
@@ -815,7 +1087,7 @@ class SendToCustomerIn(BaseModel):
     override_email: Optional[str] = None
 
 @api_router.post("/quotes/{quote_id}/send-to-customer")
-async def send_to_customer(quote_id: str, payload: SendToCustomerIn, user: dict = Depends(get_current_user)):
+async def send_to_customer(quote_id: str, payload: SendToCustomerIn, user: dict = Depends(get_active_user)):
     doc = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not doc:
         raise HTTPException(404, "Not found")
@@ -845,7 +1117,7 @@ async def send_to_customer(quote_id: str, payload: SendToCustomerIn, user: dict 
     return {"ok": True, "email_id": result.get("email_id"), "recipient": recipient}
 
 @api_router.delete("/quotes/{quote_id}")
-async def delete_quote(quote_id: str, user: dict = Depends(get_current_user)):
+async def delete_quote(quote_id: str, user: dict = Depends(get_active_user)):
     existing = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Not found")
@@ -855,7 +1127,7 @@ async def delete_quote(quote_id: str, user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 @api_router.post("/quotes/{quote_id}/rotate-signing-token")
-async def rotate_signing_token(quote_id: str, user: dict = Depends(get_current_user)):
+async def rotate_signing_token(quote_id: str, user: dict = Depends(get_active_user)):
     existing = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Not found")
@@ -1032,18 +1304,25 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
         elements.append(Paragraph(f"Valid until: {quote['valid_until']}", small))
     elements.append(Spacer(1, 14))
 
-    # Customer block
+    # Customer block — wrap in Paragraphs so long names/addresses don't overflow
+    cust_cell = ParagraphStyle("cust_cell", parent=body, fontSize=10, leading=13)
+    def _p(text):
+        safe = (str(text or "")
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;"))
+        return Paragraph(safe or "&nbsp;", cust_cell)
     cust_data = [
-        ["Prepared For:", "Project:"],
-        [cust.get("name", ""), cust.get("project_name", "") or "-"],
-        [cust.get("address", "") or "", cust.get("phone", "") or ""],
-        [cust.get("email", "") or "", ""],
+        [Paragraph("<b>Prepared For:</b>", ParagraphStyle("h", parent=cust_cell, textColor=text_secondary)),
+         Paragraph("<b>Project:</b>", ParagraphStyle("h", parent=cust_cell, textColor=text_secondary))],
+        [_p(cust.get("name", "")), _p(cust.get("project_name", "") or "-")],
+        [_p(cust.get("address", "")), _p(cust.get("phone", ""))],
+        [_p(cust.get("email", "")), _p("")],
     ]
     t = Table(cust_data, colWidths=[3.5*inch, 3.5*inch])
     t.setStyle(TableStyle([
-        ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-        ("TEXTCOLOR", (0,0), (-1,0), text_secondary),
         ("FONTSIZE", (0,0), (-1,-1), 10),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
         ("BOTTOMPADDING", (0,0), (-1,-1), 4),
     ]))
     elements.append(t)
@@ -1051,10 +1330,32 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
 
     # Scope of work - NO itemized prices!
     elements.append(Paragraph("Scope of Work", h2))
-    rows = [["#", "Photo", "Description", "Category", "Quantity"]]
+    # Paragraph styles for table cells so long text wraps inside its column
+    cell_body = ParagraphStyle("cell_body", parent=body, fontSize=10, leading=13)
+    cell_body_small = ParagraphStyle("cell_body_small", parent=body, fontSize=9, leading=12, textColor=text_secondary)
+    cell_cat = ParagraphStyle(
+        "cell_cat", parent=body, fontSize=8, leading=11, textColor=accent,
+        fontName="Helvetica-Bold", spaceAfter=0,
+    )
+    cell_qty = ParagraphStyle("cell_qty", parent=body, fontSize=10, leading=13, alignment=2)  # right
+    cell_idx = ParagraphStyle("cell_idx", parent=body, fontSize=10, leading=13, textColor=text_secondary)
+
+    def _esc(s: str) -> str:
+        return (str(s or "")
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;"))
+
+    rows = [[
+        Paragraph("<b>#</b>", ParagraphStyle("h", parent=cell_idx, textColor=colors.white)),
+        Paragraph("<b>Photo</b>", ParagraphStyle("h", parent=cell_body, textColor=colors.white)),
+        Paragraph("<b>Description</b>", ParagraphStyle("h", parent=cell_body, textColor=colors.white)),
+        Paragraph("<b>Category</b>", ParagraphStyle("h", parent=cell_body, textColor=colors.white)),
+        Paragraph("<b>Quantity</b>", ParagraphStyle("h", parent=cell_qty, textColor=colors.white)),
+    ]]
     for i, li in enumerate(quote["line_items"], 1):
-        desc = li["name"] + (f" — {li['description']}" if li.get("description") else "")
         unit_label = {"each": "ea", "sq_ft": "sq ft", "linear_ft": "lin ft", "hour": "hr"}.get(li["unit_type"], li["unit_type"])
+        # Photo cell
         photo_cell = ""
         img_path = li.get("image_path")
         if img_path:
@@ -1063,7 +1364,17 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
                 photo_cell = RLImage(io.BytesIO(img_bytes), width=0.7*inch, height=0.7*inch, kind="proportional")
             except Exception:
                 photo_cell = ""
-        rows.append([str(i), photo_cell, desc, li["category"], f"{li['quantity']:g} {unit_label}"])
+        # Description: bold name + (optional) detail line. Both wrap inside the column.
+        name_html = f"<b>{_esc(li.get('name',''))}</b>"
+        desc = li.get("description") or ""
+        if desc:
+            desc_para = Paragraph(name_html + "<br/>" + f"<font size=9 color='#57534E'>{_esc(desc)}</font>", cell_body)
+        else:
+            desc_para = Paragraph(name_html, cell_body)
+        cat_para = Paragraph(_esc(li.get("category", "")).upper(), cell_cat)
+        qty_para = Paragraph(f"{li['quantity']:g} {unit_label}", cell_qty)
+        rows.append([Paragraph(str(i), cell_idx), photo_cell, desc_para, cat_para, qty_para])
+
     tbl = Table(rows, colWidths=[0.35*inch, 0.85*inch, 3.5*inch, 1.2*inch, 1.1*inch], repeatRows=1)
     tbl.setStyle(TableStyle([
         ("BACKGROUND", (0,0), (-1,0), primary),
@@ -1071,7 +1382,8 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
         ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
         ("FONTSIZE", (0,0), (-1,-1), 10),
         ("GRID", (0,0), (-1,-1), 0.4, colors.HexColor("#E5E0D8")),
-        ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ("VALIGN", (1,1), (1,-1), "MIDDLE"),  # photo column vertically centered
         ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#F9F8F6")]),
         ("LEFTPADDING", (0,0), (-1,-1), 6),
         ("RIGHTPADDING", (0,0), (-1,-1), 6),
@@ -1106,15 +1418,37 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
     if schedule:
         elements.append(Spacer(1, 14))
         elements.append(Paragraph("Payment Schedule", h2))
-        sched_rows = [["#", "Milestone", "Due", "%", "Amount"]]
+        ms_cell = ParagraphStyle("ms_cell", parent=body, fontSize=10, leading=13)
+        ms_right = ParagraphStyle("ms_right", parent=body, fontSize=10, leading=13, alignment=2)
+        sched_rows = [[
+            Paragraph("<b>#</b>", ParagraphStyle("h", parent=ms_cell, textColor=colors.white)),
+            Paragraph("<b>Milestone</b>", ParagraphStyle("h", parent=ms_cell, textColor=colors.white)),
+            Paragraph("<b>Due</b>", ParagraphStyle("h", parent=ms_cell, textColor=colors.white)),
+            Paragraph("<b>%</b>", ParagraphStyle("h", parent=ms_right, textColor=colors.white)),
+            Paragraph("<b>Amount</b>", ParagraphStyle("h", parent=ms_right, textColor=colors.white)),
+        ]]
         sp = float(quote.get("sales_price") or 0)
         total_pct = 0.0
         for i, m in enumerate(sorted(schedule, key=lambda x: x.get("order", i)), 1):
             pct = float(m.get("percent") or 0)
             amt = round(sp * pct / 100.0, 2)
             total_pct += pct
-            sched_rows.append([str(i), m.get("label", ""), m.get("due_label", "") or "—", f"{pct:.1f}%", f"${amt:,.2f}"])
-        sched_rows.append(["", "Total", "", f"{total_pct:.1f}%", f"${round(sp * total_pct / 100.0, 2):,.2f}"])
+            label = _esc(m.get("label", ""))
+            due = _esc(m.get("due_label", "") or "—")
+            sched_rows.append([
+                Paragraph(str(i), ms_cell),
+                Paragraph(label, ms_cell),
+                Paragraph(due, ms_cell),
+                Paragraph(f"{pct:.1f}%", ms_right),
+                Paragraph(f"${amt:,.2f}", ms_right),
+            ])
+        sched_rows.append([
+            Paragraph("", ms_cell),
+            Paragraph("<b>Total</b>", ms_cell),
+            Paragraph("", ms_cell),
+            Paragraph(f"<b>{total_pct:.1f}%</b>", ms_right),
+            Paragraph(f"<b>${round(sp * total_pct / 100.0, 2):,.2f}</b>", ms_right),
+        ])
         st_tbl = Table(sched_rows, colWidths=[0.35*inch, 2.6*inch, 2.4*inch, 0.7*inch, 1.0*inch], repeatRows=1)
         st_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0,0), (-1,0), primary),
@@ -1122,9 +1456,8 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
             ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
             ("FONTSIZE", (0,0), (-1,-1), 10),
             ("GRID", (0,0), (-1,-2), 0.4, colors.HexColor("#E5E0D8")),
-            ("ALIGN", (3,1), (-1,-1), "RIGHT"),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
             ("BACKGROUND", (0,-1), (-1,-1), colors.HexColor("#F3F0EA")),
-            ("FONTNAME", (0,-1), (-1,-1), "Helvetica-Bold"),
             ("LINEABOVE", (0,-1), (-1,-1), 0.6, primary),
             ("LEFTPADDING", (0,0), (-1,-1), 6),
             ("RIGHTPADDING", (0,0), (-1,-1), 6),
@@ -1263,7 +1596,7 @@ async def _user_from_token(token: str) -> dict:
 
 # ---------------- Invoices ----------------
 @api_router.get("/invoices")
-async def list_invoices(user: dict = Depends(get_current_user)):
+async def list_invoices(user: dict = Depends(get_active_user)):
     q = {"company_id": _company_oid(user)}
     if user["role"] == "sales_rep":
         q["created_by"] = user["id"]
@@ -1271,7 +1604,7 @@ async def list_invoices(user: dict = Depends(get_current_user)):
     return [_invoice_out(d) for d in docs]
 
 @api_router.get("/invoices/{invoice_id}")
-async def get_invoice(invoice_id: str, user: dict = Depends(get_current_user)):
+async def get_invoice(invoice_id: str, user: dict = Depends(get_active_user)):
     doc = await db.invoices.find_one({"_id": ObjectId(invoice_id), "company_id": _company_oid(user)})
     if not doc:
         raise HTTPException(404, "Not found")
@@ -1280,7 +1613,7 @@ async def get_invoice(invoice_id: str, user: dict = Depends(get_current_user)):
     return _invoice_out(doc)
 
 @api_router.post("/quotes/{quote_id}/invoice")
-async def create_invoice_from_quote(quote_id: str, user: dict = Depends(get_current_user)):
+async def create_invoice_from_quote(quote_id: str, user: dict = Depends(get_active_user)):
     q = await db.quotes.find_one({"_id": ObjectId(quote_id), "company_id": _company_oid(user)})
     if not q:
         raise HTTPException(404, "Quote not found")
@@ -1317,7 +1650,7 @@ async def create_invoice_from_quote(quote_id: str, user: dict = Depends(get_curr
     return _invoice_out(doc)
 
 @api_router.post("/invoices/{invoice_id}/payments")
-async def add_payment(invoice_id: str, payload: PaymentIn, user: dict = Depends(get_current_user)):
+async def add_payment(invoice_id: str, payload: PaymentIn, user: dict = Depends(get_active_user)):
     inv = await db.invoices.find_one({"_id": ObjectId(invoice_id), "company_id": _company_oid(user)})
     if not inv:
         raise HTTPException(404, "Not found")
@@ -1384,6 +1717,38 @@ async def on_startup():
         logger.info(f"Backfilled payment_schedule on {result.modified_count} quotes")
     # Reload Resend key in case it changed
     resend.api_key = os.environ.get("RESEND_API_KEY") or ""
+    # Backfill company subscription fields on existing companies
+    bf = await db.companies.update_many(
+        {"status": {"$exists": False}},
+        {"$set": {"status": "active", "subscription_tier": "pro", "subscription_expires_at": None}},
+    )
+    if bf.modified_count:
+        logger.info(f"Backfilled subscription on {bf.modified_count} companies")
+    # Seed platform superadmin
+    OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "owner@remodelpro.com")
+    OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "Owner@2026!")
+    owner = await db.users.find_one({"email": OWNER_EMAIL})
+    if not owner:
+        await db.users.insert_one({
+            "email": OWNER_EMAIL,
+            "password_hash": hash_password(OWNER_PASSWORD),
+            "name": "Platform Owner",
+            "role": "superadmin",
+            "company_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        logger.info(f"Seeded platform superadmin: {OWNER_EMAIL}")
+    else:
+        # Ensure role + password if env changed
+        upd = {}
+        if owner.get("role") != "superadmin":
+            upd["role"] = "superadmin"
+            upd["company_id"] = None
+        if not verify_password(OWNER_PASSWORD, owner["password_hash"]):
+            upd["password_hash"] = hash_password(OWNER_PASSWORD)
+        if upd:
+            await db.users.update_one({"_id": owner["_id"]}, {"$set": upd})
+            logger.info("Updated platform superadmin from env")
     # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com")
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
