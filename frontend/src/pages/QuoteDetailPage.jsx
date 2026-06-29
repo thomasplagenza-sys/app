@@ -299,14 +299,15 @@ export default function QuoteDetailPage() {
                     <ProductImage
                       productId={li.product_id}
                       hasImage={!!li.image_path}
+                      imageId={li.image_id || undefined}
                       alt={li.name}
                       className="w-14 h-14 rounded-md border border-[#E5E0D8]"
                     />
                   </td>
                   <td className="py-2 pr-2">
                     <div className="font-medium">{li.name}</div>
-                    {li.description && (
-                      <div className="text-xs text-[#57534E]">{li.description}</div>
+                    {(li.image_caption || li.description) && (
+                      <div className="text-xs text-[#57534E]">{li.image_caption || li.description}</div>
                     )}
                   </td>
                   <td className="py-2 pr-2">

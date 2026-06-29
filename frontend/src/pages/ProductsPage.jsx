@@ -3,6 +3,7 @@ import api, { formatApiErrorDetail } from "../lib/api";
 import { Plus, Edit, Trash2, X, Upload, ImageOff } from "lucide-react";
 import { toast } from "sonner";
 import ProductImage from "../components/ProductImage";
+import ProductGalleryEditor from "../components/ProductGalleryEditor";
 
 const UNIT_OPTIONS = [
   { value: "each", label: "Each" },
@@ -29,8 +30,6 @@ export default function ProductsPage() {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(emptyForm);
-  const [pendingImage, setPendingImage] = useState(null); // File to upload after create
-  const imageRef = useRef(null);
 
   const load = async () => {
     const r = await api.get("/products", { params: { active_only: false } });
@@ -43,8 +42,6 @@ export default function ProductsPage() {
   const startNew = () => {
     setEditing(null);
     setForm(emptyForm);
-    setPendingImage(null);
-    if (imageRef.current) imageRef.current.value = "";
     setShowForm(true);
   };
   const startEdit = (p) => {
@@ -58,17 +55,7 @@ export default function ProductsPage() {
       cost_price: p.cost_price || 0,
       active: p.active,
     });
-    setPendingImage(null);
-    if (imageRef.current) imageRef.current.value = "";
     setShowForm(true);
-  };
-
-  const uploadImage = async (productId, file) => {
-    const fd = new FormData();
-    fd.append("file", file);
-    await api.post(`/products/${productId}/image`, fd, {
-      headers: { "Content-Type": "multipart/form-data" },
-    });
   };
 
   const submit = async (e) => {
@@ -79,20 +66,16 @@ export default function ProductsPage() {
         retail_price: parseFloat(form.retail_price) || 0,
         cost_price: parseFloat(form.cost_price) || 0,
       };
-      let productId;
       if (editing) {
         const r = await api.patch(`/products/${editing.id}`, body);
-        productId = r.data.id;
+        setEditing(r.data);
+        toast.success("Product updated");
       } else {
         const r = await api.post("/products", body);
-        productId = r.data.id;
+        // Switch the modal into edit-mode for the new product so the gallery editor appears
+        setEditing(r.data);
+        toast.success("Product added — now upload photos");
       }
-      if (pendingImage) {
-        await uploadImage(productId, pendingImage);
-      }
-      toast.success(editing ? "Product updated" : "Product added");
-      setShowForm(false);
-      setPendingImage(null);
       load();
     } catch (e) {
       toast.error(formatApiErrorDetail(e.response?.data?.detail) || "Failed");
@@ -279,28 +262,19 @@ export default function ProductsPage() {
                 </label>
               </div>
               <div className="md:col-span-2">
-                <Label>Photo (JPG / PNG / WEBP, ≤ 5MB)</Label>
-                <div className="flex items-center gap-3">
-                  {editing && (
-                    <ProductImage
-                      productId={editing.id}
-                      hasImage={!!editing.image_path}
-                      alt={editing.name}
-                      className="w-16 h-16 rounded-md border border-[#E5E0D8]"
-                    />
-                  )}
-                  <input
-                    ref={imageRef}
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    onChange={(e) => setPendingImage(e.target.files?.[0] || null)}
-                    className="input"
-                    data-testid="product-image-input"
+                <Label>Photo Gallery</Label>
+                {editing ? (
+                  <ProductGalleryEditor
+                    productId={editing.id}
+                    images={editing.images || []}
+                    onChange={(imgs) => {
+                      setEditing((cur) => (cur ? { ...cur, images: imgs } : cur));
+                      load();
+                    }}
                   />
-                </div>
-                {pendingImage && (
-                  <div className="text-xs text-[#57534E] mt-1 flex items-center gap-1">
-                    <Upload size={12} /> {pendingImage.name} will be uploaded on save
+                ) : (
+                  <div className="text-sm text-[#57534E] bg-[#F3F0EA] border border-dashed border-[#E5E0D8] rounded-md p-4 text-center">
+                    Save the product first — you can then upload multiple photos with per-photo captions.
                   </div>
                 )}
               </div>

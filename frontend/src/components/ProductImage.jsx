@@ -4,9 +4,13 @@ import { ImageIcon } from "lucide-react";
 
 /**
  * Renders a product image using the auth query param so it works in <img src>.
- * - `productId` is required. If product has no image, shows a placeholder.
+ * Props:
+ *  - productId: required
+ *  - hasImage: must be true to actually render an image
+ *  - imageId: optional — if set, fetches the specific gallery image; otherwise the primary one
+ *  - version: optional cache-busting number that forces a reload
  */
-export default function ProductImage({ productId, hasImage, alt, className = "", iconSize = 18 }) {
+export default function ProductImage({ productId, hasImage, imageId, version, alt, className = "", iconSize = 18 }) {
   const token = typeof window !== "undefined" ? localStorage.getItem("access_token") : null;
   if (!hasImage || !productId || !token) {
     return (
@@ -18,6 +22,10 @@ export default function ProductImage({ productId, hasImage, alt, className = "",
       </div>
     );
   }
-  const src = `${API_BASE}/products/${productId}/image?auth=${encodeURIComponent(token)}`;
+  const base = imageId
+    ? `${API_BASE}/products/${productId}/images/${imageId}`
+    : `${API_BASE}/products/${productId}/image`;
+  const v = version != null ? `&v=${version}` : "";
+  const src = `${base}?auth=${encodeURIComponent(token)}${v}`;
   return <img src={src} alt={alt || "product"} className={`object-cover ${className}`} />;
 }

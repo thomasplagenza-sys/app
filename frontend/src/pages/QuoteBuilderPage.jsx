@@ -100,6 +100,8 @@ export default function QuoteBuilderPage() {
           unit_price: p.retail_price,
           quantity: 1,
           image_path: p.image_path || null,
+          image_id: (p.images && p.images[0]?.id) || null,
+          image_caption: (p.images && p.images[0]?.caption) || "",
         },
       ];
     });
@@ -265,12 +267,19 @@ export default function QuoteBuilderPage() {
                   className="text-left p-3 border border-[#E5E0D8] rounded-md hover:border-[#2B4C3B] hover:shadow-sm transition-all bg-white"
                 >
                   <div className="flex items-start gap-3">
-                    <ProductImage
-                      productId={p.id}
-                      hasImage={!!p.image_path}
-                      alt={p.name}
-                      className="w-14 h-14 rounded-md border border-[#E5E0D8] shrink-0"
-                    />
+                    <div className="relative shrink-0">
+                      <ProductImage
+                        productId={p.id}
+                        hasImage={!!p.image_path}
+                        alt={p.name}
+                        className="w-14 h-14 rounded-md border border-[#E5E0D8]"
+                      />
+                      {p.images && p.images.length > 1 && (
+                        <span className="absolute -top-1 -right-1 bg-[#C07C5B] text-white text-[10px] font-bold rounded-full px-1.5 py-px">
+                          +{p.images.length - 1}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex-1 min-w-0">
                       <div className="text-xs text-[#C07C5B] font-semibold uppercase tracking-wide">
                         {p.category}
@@ -331,6 +340,7 @@ export default function QuoteBuilderPage() {
                       <ProductImage
                         productId={li.product_id}
                         hasImage={!!li.image_path}
+                        imageId={li.image_id || undefined}
                         alt={li.name}
                         className="w-10 h-10 rounded-md border border-[#E5E0D8] shrink-0"
                         iconSize={14}
@@ -340,6 +350,11 @@ export default function QuoteBuilderPage() {
                           {li.category}
                         </div>
                         <div className="font-semibold text-sm truncate">{li.name}</div>
+                        {li.image_caption && (
+                          <div className="text-xs text-[#57534E] mt-0.5 italic line-clamp-2">
+                            "{li.image_caption}"
+                          </div>
+                        )}
                       </div>
                       <button
                         onClick={() => removeItem(idx)}
@@ -349,6 +364,46 @@ export default function QuoteBuilderPage() {
                         <Trash2 size={14} />
                       </button>
                     </div>
+                    {/* Photo picker — appears when the product has more than one gallery image */}
+                    {(() => {
+                      const product = products.find((p) => p.id === li.product_id);
+                      const gallery = product?.images || [];
+                      if (gallery.length <= 1) return null;
+                      return (
+                        <div className="mt-2 pt-2 border-t border-dashed border-[#E5E0D8]">
+                          <div className="text-[10px] uppercase tracking-[0.12em] text-[#57534E] font-bold mb-1">
+                            Photo on Quote ({gallery.length} options)
+                          </div>
+                          <div className="flex gap-1 overflow-x-auto pb-1">
+                            {gallery.map((img) => {
+                              const selected = (li.image_id || gallery[0].id) === img.id;
+                              return (
+                                <button
+                                  key={img.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateItem(idx, { image_id: img.id, image_caption: img.caption || "" })
+                                  }
+                                  data-testid={`pick-photo-${idx}-${img.id}`}
+                                  title={img.caption || "Untitled"}
+                                  className={`shrink-0 rounded-md border-2 overflow-hidden ${
+                                    selected ? "border-[#2B4C3B]" : "border-transparent hover:border-[#E5E0D8]"
+                                  }`}
+                                >
+                                  <ProductImage
+                                    productId={li.product_id}
+                                    hasImage
+                                    imageId={img.id}
+                                    alt={img.caption || "Photo"}
+                                    className="w-10 h-10"
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="flex items-center gap-2 mt-2">
                       <input
                         type="number"

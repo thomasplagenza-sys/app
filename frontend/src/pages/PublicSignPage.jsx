@@ -234,8 +234,8 @@ export default function PublicSignPage() {
                     </td>
                     <td className="py-2 pr-2">
                       <div className="font-medium">{li.name}</div>
-                      {li.description && (
-                        <div className="text-xs text-[#57534E]">{li.description}</div>
+                      {(li.image_caption || li.description) && (
+                        <div className="text-xs text-[#57534E]">{li.image_caption || li.description}</div>
                       )}
                     </td>
                     <td className="py-2 pr-2">

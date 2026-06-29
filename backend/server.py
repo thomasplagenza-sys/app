@@ -18,7 +18,7 @@ from typing import List, Optional, Annotated, Literal
 import bcrypt
 import jwt
 from bson import ObjectId
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Query, Header
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, UploadFile, File, Form, Query, Header
 from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -339,10 +339,20 @@ class ProductIn(BaseModel):
     cost_price: float = Field(default=0, ge=0)
     active: bool = True
 
+class ProductImageOut(BaseModel):
+    id: str
+    caption: Optional[str] = ""
+    order: int = 0
+
+class ProductImageUpdate(BaseModel):
+    caption: Optional[str] = None
+    order: Optional[int] = None
+
 class ProductOut(ProductIn):
     id: str
     created_at: str
     image_path: Optional[str] = None
+    images: List[ProductImageOut] = []
 
 class LineItem(BaseModel):
     product_id: str
@@ -353,6 +363,8 @@ class LineItem(BaseModel):
     unit_price: float
     quantity: float
     image_path: Optional[str] = None
+    image_id: Optional[str] = None
+    image_caption: Optional[str] = None
 
 class CustomerInfo(BaseModel):
     name: str
@@ -872,6 +884,10 @@ async def delete_product(product_id: str, user: dict = Depends(require_role("adm
     return {"ok": True}
 
 def _product_out(d):
+    images = list(d.get("images") or [])
+    images.sort(key=lambda x: x.get("order", 0))
+    # Legacy compat: derive image_path from the primary (first) gallery image
+    primary_path = images[0].get("path") if images else d.get("image_path")
     return {
         "id": str(d["_id"]),
         "name": d["name"],
@@ -882,14 +898,18 @@ def _product_out(d):
         "cost_price": d.get("cost_price", 0),
         "active": d.get("active", True),
         "created_at": d.get("created_at", ""),
-        "image_path": d.get("image_path"),
+        "image_path": primary_path,
+        "images": [
+            {"id": img.get("id"), "caption": img.get("caption", ""), "order": img.get("order", 0)}
+            for img in images
+        ],
     }
 
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 EXT_BY_TYPE = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-@api_router.post("/products/{product_id}/image")
-async def upload_product_image(product_id: str, file: UploadFile = File(...), user: dict = Depends(require_role("admin"))):
+@api_router.post("/products/{product_id}/images")
+async def upload_product_image_gallery(product_id: str, file: UploadFile = File(...), caption: str = Form(""), user: dict = Depends(require_role("admin"))):
     existing = await db.products.find_one({"_id": ObjectId(product_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Product not found")
@@ -900,33 +920,101 @@ async def upload_product_image(product_id: str, file: UploadFile = File(...), us
     if len(data) > 5 * 1024 * 1024:
         raise HTTPException(400, "Max 5MB image")
     ext = EXT_BY_TYPE[ct]
-    path = f"{APP_NAME}/products/{product_id}/{uuid.uuid4()}.{ext}"
+    img_id = str(uuid.uuid4())
+    path = f"{APP_NAME}/products/{product_id}/{img_id}.{ext}"
     result = put_object(path, data, ct)
-    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": {"image_path": result["path"], "image_content_type": ct}})
-    return {"image_path": result["path"]}
+    images = list(existing.get("images") or [])
+    new_img = {
+        "id": img_id,
+        "path": result["path"],
+        "content_type": ct,
+        "caption": caption.strip(),
+        "order": len(images) + 1,
+    }
+    images.append(new_img)
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": {"images": images}})
+    return {"id": img_id, "caption": new_img["caption"], "order": new_img["order"]}
+
+@api_router.patch("/products/{product_id}/images/{img_id}")
+async def update_product_image(product_id: str, img_id: str, payload: ProductImageUpdate, user: dict = Depends(require_role("admin"))):
+    existing = await db.products.find_one({"_id": ObjectId(product_id), "company_id": _company_oid(user)})
+    if not existing:
+        raise HTTPException(404, "Product not found")
+    images = list(existing.get("images") or [])
+    found = next((img for img in images if img.get("id") == img_id), None)
+    if not found:
+        raise HTTPException(404, "Image not found")
+    if payload.caption is not None:
+        found["caption"] = payload.caption.strip()
+    if payload.order is not None:
+        found["order"] = int(payload.order)
+    # Re-sort by order so the "primary" calculation is stable
+    images.sort(key=lambda x: x.get("order", 0))
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": {"images": images}})
+    return {"id": img_id, "caption": found.get("caption", ""), "order": found.get("order", 0)}
+
+@api_router.delete("/products/{product_id}/images/{img_id}")
+async def delete_product_image(product_id: str, img_id: str, user: dict = Depends(require_role("admin"))):
+    existing = await db.products.find_one({"_id": ObjectId(product_id), "company_id": _company_oid(user)})
+    if not existing:
+        raise HTTPException(404, "Product not found")
+    images = [img for img in (existing.get("images") or []) if img.get("id") != img_id]
+    # Re-number to keep order contiguous
+    images.sort(key=lambda x: x.get("order", 0))
+    for i, img in enumerate(images, 1):
+        img["order"] = i
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": {"images": images}})
+    return {"ok": True, "remaining": len(images)}
+
+@api_router.get("/products/{product_id}/images/{img_id}")
+async def serve_product_image(product_id: str, img_id: str, request: Request, auth: Optional[str] = Query(None)):
+    if auth:
+        user = await _user_from_token(auth)
+    else:
+        user = await get_current_user(request)
+    doc = await db.products.find_one({"_id": ObjectId(product_id)})
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if user.get("company_id") and doc.get("company_id") and str(doc["company_id"]) != str(user["company_id"]):
+        raise HTTPException(404, "Not found")
+    img = next((i for i in (doc.get("images") or []) if i.get("id") == img_id), None)
+    if not img:
+        raise HTTPException(404, "Image not found")
+    data, ct = get_object(img["path"])
+    return Response(content=data, media_type=img.get("content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
 
 @api_router.delete("/products/{product_id}/image")
 async def remove_product_image(product_id: str, user: dict = Depends(require_role("admin"))):
     existing = await db.products.find_one({"_id": ObjectId(product_id), "company_id": _company_oid(user)})
     if not existing:
         raise HTTPException(404, "Product not found")
-    await db.products.update_one({"_id": ObjectId(product_id)}, {"$unset": {"image_path": "", "image_content_type": ""}})
+    await db.products.update_one(
+        {"_id": ObjectId(product_id)},
+        {"$unset": {"image_path": "", "image_content_type": ""}, "$set": {"images": []}},
+    )
     return {"ok": True}
 
 @api_router.get("/products/{product_id}/image")
 async def get_product_image(product_id: str, request: Request, auth: Optional[str] = Query(None)):
-    # Allow either Authorization header / cookie or ?auth= for use in <img src>
+    # Legacy: serve the primary (first) image so existing <img> tags still work.
     if auth:
         user = await _user_from_token(auth)
     else:
         user = await get_current_user(request)
     doc = await db.products.find_one({"_id": ObjectId(product_id)})
-    if not doc or not doc.get("image_path"):
+    if not doc:
         raise HTTPException(404, "No image")
     if user.get("company_id") and doc.get("company_id") and str(doc["company_id"]) != str(user["company_id"]):
         raise HTTPException(404, "No image")
-    data, content_type = get_object(doc["image_path"])
-    return Response(content=data, media_type=doc.get("image_content_type") or content_type, headers={"Cache-Control": "private, max-age=3600"})
+    images = sorted(list(doc.get("images") or []), key=lambda x: x.get("order", 0))
+    if images:
+        first = images[0]
+        data, ct = get_object(first["path"])
+        return Response(content=data, media_type=first.get("content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
+    if doc.get("image_path"):
+        data, ct = get_object(doc["image_path"])
+        return Response(content=data, media_type=doc.get("image_content_type") or ct, headers={"Cache-Control": "private, max-age=3600"})
+    raise HTTPException(404, "No image")
 
 # ---------------- Contract templates ----------------
 @api_router.get("/contract-templates")
@@ -1365,8 +1453,10 @@ def _build_quote_pdf(quote: dict, company: Optional[dict] = None) -> bytes:
             except Exception:
                 photo_cell = ""
         # Description: bold name + (optional) detail line. Both wrap inside the column.
+        # If a per-photo caption was chosen for this line item, prefer it over the generic description.
         name_html = f"<b>{_esc(li.get('name',''))}</b>"
-        desc = li.get("description") or ""
+        per_photo = (li.get("image_caption") or "").strip()
+        desc = per_photo or (li.get("description") or "")
         if desc:
             desc_para = Paragraph(name_html + "<br/>" + f"<font size=9 color='#57534E'>{_esc(desc)}</font>", cell_body)
         else:
@@ -1715,6 +1805,18 @@ async def on_startup():
     result = await db.quotes.update_many({"payment_schedule": {"$exists": False}}, {"$set": {"payment_schedule": default_schedule_doc}})
     if result.modified_count:
         logger.info(f"Backfilled payment_schedule on {result.modified_count} quotes")
+    # Backfill products: migrate single image_path → images[] gallery so old data works with the new endpoints
+    async for p in db.products.find({"image_path": {"$exists": True, "$ne": None}, "images": {"$in": [None, []]}}, {"_id": 1, "image_path": 1, "image_content_type": 1}):
+        await db.products.update_one(
+            {"_id": p["_id"]},
+            {"$set": {"images": [{
+                "id": str(uuid.uuid4()),
+                "path": p["image_path"],
+                "content_type": p.get("image_content_type") or "image/png",
+                "caption": "",
+                "order": 1,
+            }]}},
+        )
     # Reload Resend key in case it changed
     resend.api_key = os.environ.get("RESEND_API_KEY") or ""
     # Backfill company subscription fields on existing companies
